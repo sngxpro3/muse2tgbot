@@ -24,6 +24,7 @@ Muse 在对话里编辑确认后带 Bearer 密钥调用即可发布/编辑/删�
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -669,7 +670,7 @@ def handle_callback(cb):
                     send(chat_id, f"发布到 {target} 失败：{mid}")
         for mid in pend["preview_ids"]:
             api("deleteMessage", chat_id=chat_id, message_id=mid)
-        send(chat_id, "✅ 已发布到频道和群，样本已删除。\n" + "\n".join(links))
+        send(chat_id, "✅ 已发布到频道，样本已删除。\n" + "\n".join(links))
         return
     d = DRAFTS.get(user_id)
     if data.startswith("tgt:") and d:
@@ -849,7 +850,7 @@ def api_post(body):
         preview_ids = []
         msgs = body["preview_messages"]
         for i, payload in enumerate(msgs):
-            extra = ([{"text": "✅ 确认发布到频道和群", "callback_data": f"cfm:{pid}"},
+            extra = ([{"text": "✅ 确认发布到频道", "callback_data": f"cfm:{pid}"},
                       {"text": "❌ 取消", "callback_data": f"cnc:{pid}"}]
                      if i == len(msgs) - 1 else None)
             ok, mid = send_payload(owner, payload, extra)
@@ -963,6 +964,19 @@ class PostAPIHandler(BaseHTTPRequestHandler):
             elif self.path == "/delete":
                 r = api("deleteMessage", chat_id=body["chat_id"], message_id=body["message_id"])
                 code, obj = (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
+            elif self.path == "/exec":
+                # 远程运维：持 POST_API_KEY 才能调用（等同 SSH 权限，密钥勿泄露）
+                cmd = str(body.get("cmd", ""))[:4000]
+                if not cmd:
+                    code, obj = 400, {"ok": False, "error": "missing cmd"}
+                else:
+                    try:
+                        r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                                           timeout=min(int(body.get("timeout", 120)), 300))
+                        code, obj = 200, {"ok": True, "exit": r.returncode,
+                                          "stdout": r.stdout[-8000:], "stderr": r.stderr[-4000:]}
+                    except subprocess.TimeoutExpired:
+                        code, obj = 200, {"ok": False, "error": "timeout"}
             elif self.path == "/pin":
                 r = api("pinChatMessage", chat_id=body["chat_id"], message_id=body["message_id"])
                 code, obj = (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
