@@ -148,6 +148,32 @@ def send_document_upload(chat_id, file_url, filename, caption="", buttons=None, 
         return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
 
 
+def send_file_b64(chat_id, b64data, filename, caption="", buttons=None, kind="document"):
+    """base64 文件直传 Telegram（横幅图/IPA 不经第三方图床）。"""
+    import base64 as _b64
+    file_data = _b64.b64decode(b64data)
+    boundary = uuid.uuid4().hex
+    parts = []
+    def field(name, value):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    field("chat_id", str(chat_id))
+    if caption:
+        field("caption", caption); field("parse_mode", "HTML")
+    if buttons:
+        field("reply_markup", json.dumps({"inline_keyboard": buttons}))
+    ctype = "image/jpeg" if kind == "photo" else "application/octet-stream"
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{kind}\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n".encode() + file_data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    method = "sendPhoto" if kind == "photo" else "sendDocument"
+    req = urllib.request.Request(f"{API}/{method}", data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
+
+
 def parse_buttons(text):
     """按钮格式：一行一个，文字 - 链接；| 表示同行并排。返回 inline_keyboard 或 None。"""
     rows = []
@@ -813,6 +839,12 @@ def send_payload(chat_id, payload, extra_row=None):
         r = api("copyMessage", chat_id=chat_id, from_chat_id=src["chat_id"],
                 message_id=src["message_id"], caption=payload.get("text") or None,
                 parse_mode="HTML" if payload.get("text") else None, reply_markup=markup)
+    elif payload.get("photo_b64"):
+        r = send_file_b64(chat_id, payload["photo_b64"], payload.get("filename", "banner.jpg"),
+            payload.get("text", ""), buttons or None, kind="photo")
+    elif payload.get("document_b64"):
+        r = send_file_b64(chat_id, payload["document_b64"], payload.get("filename", "file.ipa"),
+            payload.get("text", ""), buttons or None, kind="document")
     elif payload.get("document_upload_url"):
         r = send_document_upload(chat_id, payload["document_upload_url"],
             payload.get("filename", "file.ipa"), payload.get("text", ""), buttons or None)
@@ -885,6 +917,15 @@ def api_post(body):
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"]}
+    if body.get("photo_b64") or body.get("document_b64"):
+        kind = "photo" if body.get("photo_b64") else "document"
+        r = send_file_b64(body["chat_id"], body[kind + "_b64"],
+            body.get("filename", "banner.jpg" if kind == "photo" else "file.ipa"),
+            body.get("text", ""), body.get("buttons"), kind=kind)
+        if not r.get("ok"):
+            return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+        return 200, {"ok": True, "message_id": r["result"]["message_id"],
+                     "chat_id": r["result"]["chat"]["id"]}
     if body.get("document_upload_url"):
         r = send_document_upload(body["chat_id"], body["document_upload_url"],
             body.get("filename", "file.ipa"), body.get("text", ""),
