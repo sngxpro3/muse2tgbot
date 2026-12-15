@@ -753,6 +753,12 @@ def set_bot_commands():
     ]
     api("setMyCommands", commands=private, scope={"type": "all_private_chats"})
     api("setMyCommands", commands=group, scope={"type": "all_group_chats"})
+    api("setMyCommands", commands=group, scope={"type": "all_chat_administrators"})
+    for t in CFG["targets"]:
+        cid = t.get("chat_id")
+        if isinstance(cid, int):
+            api("setMyCommands", commands=group, scope={"type": "chat", "chat_id": cid})
+    api("setChatMenuButton", menu_button={"type": "commands"})
 
 
 def handle_private(msg):
