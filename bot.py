@@ -505,6 +505,31 @@ def handle_group_message(msg):
             return
 
 
+USAGE = {
+    "/pin": "⚠️ 操作不正确：/pin 需要指定消息。\n正确用法：在群里长按要置顶的消息 → 回复 → 输入 /pin 发送。",
+    "/del": "⚠️ 操作不正确：/del 需要指定消息。\n正确用法：在群里长按要删除的消息 → 回复 → 输入 /del 发送。",
+    "/mute": "⚠️ 操作不正确：/mute 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /mute 30m 发送（支持 30m/2h/1d，默认 1 小时）。",
+    "/unmute": "⚠️ 操作不正确：/unmute 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /unmute 发送。",
+    "/kick": "⚠️ 操作不正确：/kick 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /kick 发送。",
+    "/ban": "⚠️ 操作不正确：/ban 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /ban 发送。",
+    "/tban": "⚠️ 操作不正确：/tban 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /tban 2h 发送（支持 2h/1d/1w）。",
+    "/unban": "⚠️ 操作不正确：/unban 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /unban 发送。",
+    "/warn": "⚠️ 操作不正确：/warn 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /warn 发送（累计 3 次自动禁言 1 小时）。",
+    "/unwarn": "⚠️ 操作不正确：/unwarn 需要指定成员。\n正确用法：在群里长按该成员的消息 → 回复 → 输入 /unwarn 发送。",
+    "/report": "⚠️ 操作不正确：/report 需要指定消息。\n正确用法：长按要举报的消息 → 回复 → 输入 /report 发送。",
+    "/addad": "⚠️ 操作不正确：/addad 需要带广告词。\n正确用法：/addad 刷单",
+    "/delad": "⚠️ 操作不正确：/delad 需要带广告词。\n正确用法：/delad 刷单",
+    "/addfaq": "⚠️ 操作不正确：/addfaq 需要关键词和答复。\n正确用法：/addfaq 怎么安装=下载 IPA 后用签名工具自签安装",
+    "/delfaq": "⚠️ 操作不正确：/delfaq 需要带关键词。\n正确用法：/delfaq 怎么安装",
+    "/setwelcome": "⚠️ 操作不正确：/setwelcome 需要带欢迎语。\n正确用法：/setwelcome 欢迎 {name} 加入！请先看置顶公告。",
+    "/setrules": "⚠️ 操作不正确：/setrules 需要带群规内容。\n正确用法：/setrules 禁止广告，违规禁言。",
+    "/lock": "⚠️ 操作不正确：/lock 需要指定内容类型。\n正确用法：/lock sticker（可选 sticker/animation/voice/video_note）",
+    "/unlock": "⚠️ 操作不正确：/unlock 需要指定内容类型。\n正确用法：/unlock sticker（可选 sticker/animation/voice/video_note）",
+    "/night": "⚠️ 操作不正确：/night 需要 on 或 off。\n正确用法：/night on 开启，/night off 关闭。",
+    "/purge": "⚠️ 操作不正确：/purge 需要带数量。\n正确用法：/purge 20（清理最近 20 条，最多 100）",
+}
+GROUP_ONLY = set(USAGE) | {"/chatid", "/rules", "/adlist"}
+
 def handle_admin_command(msg):
     chat_id, text = msg["chat"]["id"], (msg.get("text") or "").strip()
     reply = msg.get("reply_to_message")
@@ -518,6 +543,8 @@ def handle_admin_command(msg):
         send(chat_id, CFG["rules_text"] or "群主还没设置群规。")
         return True
     if cmd == "/report":
+        if not reply:
+            send(chat_id, USAGE["/report"])
         if reply:
             notify_owner(f"📣 群 {chat_id} 有举报，被举报人 {reply.get('from',{}).get('first_name','')}（{reply.get('from',{}).get('id')}）：{(reply.get('text') or reply.get('caption') or '[媒体]')[:200]}")
             send(chat_id, "已举报给群主。")
@@ -555,14 +582,20 @@ def handle_admin_command(msg):
     elif cmd == "/night":
         CFG["night_mode"]["enabled"] = arg == "on"; save_cfg()
         send(chat_id, f"夜间模式{'已开' if arg == 'on' else '已关'}（{CFG['night_mode']['start']}:00-{CFG['night_mode']['end']}:00 非群主消息自动删除）。")
+    elif cmd == "/purge" and not arg.isdigit():
+        send(chat_id, USAGE["/purge"])
     elif cmd == "/purge":
-        n = min(int(arg) if arg.isdigit() else 20, 100)
+        n = min(int(arg), 100)
         ids = STATE.get("recent_msgs", {}).get(str(chat_id), [])[-n:]
         for mid in ids:
             api("deleteMessage", chat_id=chat_id, message_id=mid)
         send(chat_id, f"已清理最近 {len(ids)} 条。")
+    elif cmd in ("/addad", "/delad", "/addfaq", "/delfaq", "/setwelcome", "/setrules",
+                 "/lock", "/unlock") or (cmd == "/night" and arg not in ("on", "off")):
+        send(chat_id, USAGE[cmd])
     elif not reply:
-        send(chat_id, "回复目标消息再发这个命令。")
+        send(chat_id, USAGE.get(cmd, "⚠️ 操作不正确：请回复目标消息再发这个命令。"))
+    elif False:
         return True
     else:
         target = reply.get("from", {})
@@ -748,8 +781,11 @@ def handle_private(msg):
         s = STATE["stats"].get(day, {})
         send(chat_id, f"📊 {day}：入群 {s.get('joined', 0)}，删广告 {s.get('ad_deleted', 0)}，"
                       f"删新人链接 {s.get('link_deleted', 0)}，验证超时踢出 {s.get('verify_kicked', 0)}")
+    elif text.split("@")[0].split()[0] in GROUP_ONLY if text.startswith("/") else False:
+        cmd0 = text.split("@")[0].split()[0]
+        send(chat_id, USAGE.get(cmd0, f"⚠️ 操作不正确：{cmd0} 是群里用的命令，请到群组里发送。"))
     elif not handle_draft(chat_id, user_id, msg):
-        send(chat_id, HELP)
+        send(chat_id, "⚠️ 没看懂。发 /start 查看功能说明，或 /newpost 新建帖子。")
 
 
 # ---------------- 对话发帖 API（Muse 调用） ----------------
