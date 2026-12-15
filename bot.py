@@ -654,14 +654,72 @@ def handle_callback(cb):
         send(chat_id, "已取消。")
 
 
-HELP = ("🤖 群管+发帖机器人\n\n"
-        "/newpost 新建帖子（图文+按钮，可定时）\n"
-        "/scheduled 查看定时帖子\n"
-        "/stats 今日统计\n"
-        "/myid 查看我的 ID\n"
-        "群里：/chatid 查群 ID /rules 群规 /report 举报（回复消息）\n"
-        "群主回复消息：/pin /del /mute 30m /unmute /kick /ban /tban 2h /unban /warn /unwarn\n"
-        "群主设置：/addad 词 /delad 词 /adlist /addfaq 词=答 /delfaq 词 /setwelcome 文 /setrules 文 /lock sticker /unlock sticker /night on|off /purge 20")
+HELP = """🤖 群管+发帖机器人
+
+
+/start — 显示本说明
+/newpost — 新建帖子（图文+按钮，可定时）
+/scheduled — 查看定时帖子
+/stats — 今日统计
+/myid — 查看我的 ID
+
+
+/chatid — 查看本群 ID
+/rules — 查看群规
+/report — 举报（回复目标消息发送）
+
+（回复目标消息发送）
+/pin — 置顶该消息
+/del — 删除该消息
+/mute 30m — 禁言（支持 30m/2h/1d/1w，默认 1 小时）
+/unmute — 解除禁言
+/kick — 踢出（可重新加入）
+/ban — 永久封禁
+/tban 2h — 临时封禁（支持 2h/1d/1w）
+/unban — 解除封禁
+/warn — 警告一次（累计 3 次自动禁言 1 小时）
+/unwarn — 清除警告记录
+
+（群里发送）
+/addad 词 — 添加自定义广告词
+/delad 词 — 删除自定义广告词
+/adlist — 查看自定义广告词
+/addfaq 词=答 — 添加关键词自动回复
+/delfaq 词 — 删除关键词自动回复
+/setwelcome 文 — 设置欢迎语（{name} 为新人名字）
+/setrules 文 — 设置群规
+/lock sticker — 锁定内容（sticker/animation/voice/video_note）
+/unlock sticker — 解锁内容
+/night on — 开启夜间模式（/night off 关闭）
+/purge 20 — 批量清理最近消息（最多 100 条）"""
+
+
+def set_bot_commands():
+    private = [
+    {"command": "start", "description": "显示功能说明"},
+    {"command": "newpost", "description": "新建帖子（图文+按钮，可定时）"},
+    {"command": "scheduled", "description": "查看定时帖子"},
+    {"command": "stats", "description": "今日统计"},
+    {"command": "myid", "description": "查看我的 ID"},
+    ]
+    group = [
+    {"command": "chatid", "description": "查看本群 ID"},
+    {"command": "rules", "description": "查看群规"},
+    {"command": "report", "description": "举报（回复目标消息）"},
+    {"command": "pin", "description": "置顶（回复消息，群主）"},
+    {"command": "del", "description": "删除（回复消息，群主）"},
+    {"command": "mute", "description": "禁言 30m（回复消息，群主）"},
+    {"command": "unmute", "description": "解除禁言（回复消息，群主）"},
+    {"command": "kick", "description": "踢出（回复消息，群主）"},
+    {"command": "ban", "description": "封禁（回复消息，群主）"},
+    {"command": "tban", "description": "临时封禁 2h（回复消息，群主）"},
+    {"command": "unban", "description": "解封（回复消息，群主）"},
+    {"command": "warn", "description": "警告（回复消息，群主）"},
+    {"command": "unwarn", "description": "清除警告（回复消息，群主）"},
+    {"command": "purge", "description": "批量清理消息（群主）"},
+    ]
+    api("setMyCommands", commands=private, scope={"type": "all_private_chats"})
+    api("setMyCommands", commands=group, scope={"type": "all_group_chats"})
 
 
 def handle_private(msg):
@@ -897,6 +955,7 @@ def main():
     me = api("getMe")
     if not me.get("ok"):
         sys.exit(f"token 无效或网络不通：{me.get('description', '')[:200]}")
+    set_bot_commands()
     print(f"机器人 @{me['result']['username']} 已启动", flush=True)
     threading.Thread(target=scheduler_loop, daemon=True).start()
     start_post_api()
