@@ -50,6 +50,16 @@ DEFAULT_CONFIG = {
     "ad_keywords": ["加微信", "兼职赚钱", "刷单", "博彩", "usdt兑换", "代充"],
     "faq": {"怎么安装": "下载 IPA 后用签名工具自签安装，详见置顶教程。"},
     "timezone_offset_hours": 8,
+    "ad_whitelist": [],
+    "flood_limit": 8,           # 10 秒内消息数上限，0=关
+    "flood_mute_min": 10,       # 刷屏禁言分钟
+    "repeat_limit": 4,          # 连续相同内容上限，0=关
+    "warn_limit": 3,            # 警告累计上限，达到禁言 1 小时
+    "delete_service_msgs": True,    # 删除入群/退群系统消息
+    "block_forward_channel": False, # 删除转发自频道的消息
+    "night_mode": {"enabled": False, "start": 0, "end": 6},  # 夜间禁言时段（本地时）
+    "locks": {"sticker": False, "animation": False, "voice": False, "video_note": False},
+    "rules_text": "",
 }
 
 
@@ -297,8 +307,45 @@ def bump_stat(key):
     save_state()
 
 
+def parse_duration(text, default_sec=3600):
+    m = re.match(r"^(\d+)\s*([mhdw])?$", (text or "").strip().lower())
+    if not m:
+        return default_sec
+    n = int(m.group(1))
+    return n * {"m": 60, "h": 3600, "d": 86400, "w": 604800}.get(m.group(2) or "m", 60)
+
+
+def notify_owner(text):
+    for oid in CFG["owner_ids"]:
+        send(oid, text)
+
+
+def add_warn(chat_id, user_id, name=""):
+    warns = STATE.setdefault("warns", {})
+    key = f"{chat_id}:{user_id}"
+    warns[key] = warns.get(key, 0) + 1
+    save_state()
+    if warns[key] >= CFG["warn_limit"]:
+        restrict(chat_id, user_id, until=int(time.time()) + 3600)
+        warns[key] = 0
+        save_state()
+        send(chat_id, f"⚠️ {name} 警告累计达上限，已禁言 1 小时。")
+    else:
+        send(chat_id, f"⚠️ {name} 被警告（{warns[key]}/{CFG['warn_limit']}）。")
+    return warns[key]
+
+
 def handle_new_members(msg):
     chat_id = msg["chat"]["id"]
+    if CFG["delete_service_msgs"]:
+        api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+    joins = STATE.setdefault("recent_joins", [])
+    now = time.time()
+    joins[:] = [t for t in joins if now - t < 60] + [now] * len(msg.get("new_chat_members", []))
+    save_state()
+    if len(joins) >= 10:
+        notify_owner(f"🚨 疑似炸群：群 {chat_id} 1 分钟内入群 {len(joins)} 人，验证已自动开启拦截。")
+        bump_stat("raid_alert")
     for u in msg.get("new_chat_members", []):
         if u.get("is_bot"):
             continue
@@ -390,7 +437,46 @@ def handle_group_message(msg):
             "file_name": msg["document"].get("file_name", ""),
             "file_size": msg["document"].get("file_size", 0)}
         save_state()
+    # 记录最近消息 ID 供 /purge
+    recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
+    recent.append(msg["message_id"])
+    del recent[:-200]
     if is_owner(user.get("id")):
+        return
+    # 夜间模式
+    nm = CFG["night_mode"]
+    if nm.get("enabled"):
+        hour = datetime.now(TZ).hour
+        in_night = nm["start"] <= hour < nm["end"] if nm["start"] < nm["end"] else (hour >= nm["start"] or hour < nm["end"])
+        if in_night:
+            api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+            bump_stat("night_deleted")
+            return
+    # 内容锁
+    for kind, locked in CFG["locks"].items():
+        if locked and msg.get(kind):
+            api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+            bump_stat("lock_deleted")
+            return
+    # 转发频道拦截
+    if CFG["block_forward_channel"] and (msg.get("forward_from_chat") or {}).get("type") == "channel":
+        api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        bump_stat("forward_deleted")
+        return
+    # 防刷屏：频率 + 重复内容
+    uid = user.get("id")
+    hist = STATE.setdefault("msg_hist", {}).setdefault(f"{chat_id}:{uid}", [])
+    now = time.time()
+    hist[:] = [h for h in hist if now - h[0] < 10] + [[now, text[:80]]]
+    save_state()
+    flood = CFG["flood_limit"] and len(hist) > CFG["flood_limit"]
+    repeat = CFG["repeat_limit"] and text and sum(1 for h in hist if h[1] == text[:80]) >= CFG["repeat_limit"]
+    if flood or repeat:
+        api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        restrict(chat_id, uid, until=int(now) + CFG["flood_mute_min"] * 60)
+        hist.clear(); save_state()
+        send(chat_id, f"🚫 {user.get('first_name','')} 刷屏，已禁言 {CFG['flood_mute_min']} 分钟。")
+        bump_stat("flood_muted")
         return
     # 广告拦截：内置词库+自定义词+正则，归一化防变体；累计3次禁言1小时
     if is_ad(text, CFG):
@@ -422,30 +508,93 @@ def handle_group_message(msg):
 def handle_admin_command(msg):
     chat_id, text = msg["chat"]["id"], (msg.get("text") or "").strip()
     reply = msg.get("reply_to_message")
-    cmd = text.split()[0].split("@")[0] if text else ""
+    parts = text.split()
+    cmd = parts[0].split("@")[0] if parts else ""
+    arg = text[len(parts[0]):].strip() if parts else ""
     if cmd == "/chatid":
         send(chat_id, f"本群 ID：<code>{chat_id}</code>")
         return True
-    if cmd not in ("/pin", "/del", "/mute", "/kick", "/unmute"):
+    if cmd == "/rules":
+        send(chat_id, CFG["rules_text"] or "群主还没设置群规。")
+        return True
+    if cmd == "/report":
+        if reply:
+            notify_owner(f"📣 群 {chat_id} 有举报，被举报人 {reply.get('from',{}).get('first_name','')}（{reply.get('from',{}).get('id')}）：{(reply.get('text') or reply.get('caption') or '[媒体]')[:200]}")
+            send(chat_id, "已举报给群主。")
+        return True
+    owner_cmds = ("/pin", "/del", "/mute", "/kick", "/unmute", "/warn", "/unwarn", "/ban",
+                  "/unban", "/tban", "/purge", "/addad", "/delad", "/adlist", "/addfaq",
+                  "/delfaq", "/setwelcome", "/setrules", "/lock", "/unlock", "/night")
+    if cmd not in owner_cmds:
         return False
     if not is_owner(msg.get("from", {}).get("id")):
         return True
-    if not reply:
+
+    def save_cfg():
+        CONFIG_PATH.write_text(json.dumps(CFG, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    if cmd == "/addad" and arg:
+        CFG["ad_keywords"].append(arg); save_cfg(); send(chat_id, f"已加广告词：{arg}")
+    elif cmd == "/delad" and arg:
+        CFG["ad_keywords"] = [k for k in CFG["ad_keywords"] if k != arg]; save_cfg()
+        send(chat_id, f"已删广告词：{arg}")
+    elif cmd == "/adlist":
+        send(chat_id, "自定义广告词：" + ("、".join(CFG["ad_keywords"]) or "（空，内置词库始终生效）"))
+    elif cmd == "/addfaq" and "=" in arg:
+        kw, ans = [x.strip() for x in arg.split("=", 1)]
+        CFG["faq"][kw] = ans; save_cfg(); send(chat_id, f"已加 FAQ：{kw}")
+    elif cmd == "/delfaq" and arg:
+        CFG["faq"].pop(arg, None); save_cfg(); send(chat_id, f"已删 FAQ：{arg}")
+    elif cmd == "/setwelcome" and arg:
+        CFG["welcome_text"] = arg; save_cfg(); send(chat_id, "欢迎语已更新（{name} 为新人名字）。")
+    elif cmd == "/setrules" and arg:
+        CFG["rules_text"] = arg; save_cfg(); send(chat_id, "群规已更新，成员发 /rules 查看。")
+    elif cmd in ("/lock", "/unlock") and arg in CFG["locks"]:
+        CFG["locks"][arg] = cmd == "/lock"; save_cfg()
+        send(chat_id, f"{'已锁定' if cmd == '/lock' else '已解锁'}：{arg}（sticker贴纸/animation动图/voice语音/video_note视频消息）")
+    elif cmd == "/night":
+        CFG["night_mode"]["enabled"] = arg == "on"; save_cfg()
+        send(chat_id, f"夜间模式{'已开' if arg == 'on' else '已关'}（{CFG['night_mode']['start']}:00-{CFG['night_mode']['end']}:00 非群主消息自动删除）。")
+    elif cmd == "/purge":
+        n = min(int(arg) if arg.isdigit() else 20, 100)
+        ids = STATE.get("recent_msgs", {}).get(str(chat_id), [])[-n:]
+        for mid in ids:
+            api("deleteMessage", chat_id=chat_id, message_id=mid)
+        send(chat_id, f"已清理最近 {len(ids)} 条。")
+    elif not reply:
         send(chat_id, "回复目标消息再发这个命令。")
         return True
-    target_id = reply.get("from", {}).get("id")
-    if cmd == "/pin":
-        api("pinChatMessage", chat_id=chat_id, message_id=reply["message_id"])
-    elif cmd == "/del":
-        api("deleteMessage", chat_id=chat_id, message_id=reply["message_id"])
-    elif cmd == "/mute":
-        restrict(chat_id, target_id, until=int(time.time()) + 3600)
-        send(chat_id, "已禁言 1 小时。")
-    elif cmd == "/unmute":
-        unrestrict(chat_id, target_id)
-    elif cmd == "/kick":
-        api("banChatMember", chat_id=chat_id, user_id=target_id,
-            until_date=int(time.time()) + 60)
+    else:
+        target = reply.get("from", {})
+        target_id, tname = target.get("id"), target.get("first_name", "")
+        if cmd == "/pin":
+            api("pinChatMessage", chat_id=chat_id, message_id=reply["message_id"])
+        elif cmd == "/del":
+            api("deleteMessage", chat_id=chat_id, message_id=reply["message_id"])
+        elif cmd == "/mute":
+            sec = parse_duration(arg, 3600)
+            restrict(chat_id, target_id, until=int(time.time()) + sec)
+            send(chat_id, f"已禁言 {tname} {sec // 60} 分钟。")
+        elif cmd == "/unmute":
+            unrestrict(chat_id, target_id); send(chat_id, f"已解除 {tname} 禁言。")
+        elif cmd == "/kick":
+            api("banChatMember", chat_id=chat_id, user_id=target_id, until_date=int(time.time()) + 60)
+            send(chat_id, f"已踢出 {tname}（可重新加入）。")
+        elif cmd == "/ban":
+            api("banChatMember", chat_id=chat_id, user_id=target_id)
+            send(chat_id, f"已封禁 {tname}。")
+        elif cmd == "/tban":
+            sec = parse_duration(arg, 86400)
+            api("banChatMember", chat_id=chat_id, user_id=target_id, until_date=int(time.time()) + sec)
+            send(chat_id, f"已临时封禁 {tname} {sec // 3600} 小时。")
+        elif cmd == "/unban":
+            api("unbanChatMember", chat_id=chat_id, user_id=target_id, only_if_banned=True)
+            send(chat_id, f"已解封 {tname}。")
+        elif cmd == "/warn":
+            add_warn(chat_id, target_id, tname)
+        elif cmd == "/unwarn":
+            STATE.setdefault("warns", {})[f"{chat_id}:{target_id}"] = 0; save_state()
+            send(chat_id, f"已清除 {tname} 的警告。")
     api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
     return True
 
@@ -510,7 +659,9 @@ HELP = ("🤖 群管+发帖机器人\n\n"
         "/scheduled 查看定时帖子\n"
         "/stats 今日统计\n"
         "/myid 查看我的 ID\n"
-        "群里：/chatid 查群 ID；回复消息发 /pin /del /mute /kick /unmute")
+        "群里：/chatid 查群 ID /rules 群规 /report 举报（回复消息）\n"
+        "群主回复消息：/pin /del /mute 30m /unmute /kick /ban /tban 2h /unban /warn /unwarn\n"
+        "群主设置：/addad 词 /delad 词 /adlist /addfaq 词=答 /delfaq 词 /setwelcome 文 /setrules 文 /lock sticker /unlock sticker /night on|off /purge 20")
 
 
 def handle_private(msg):
@@ -763,6 +914,9 @@ def main():
                     msg = upd["message"]
                     if msg.get("new_chat_members"):
                         handle_new_members(msg)
+                    elif msg.get("left_chat_member"):
+                        if CFG["delete_service_msgs"]:
+                            api("deleteMessage", chat_id=msg["chat"]["id"], message_id=msg["message_id"])
                     elif msg["chat"]["type"] == "private":
                         handle_private(msg)
                     elif not handle_admin_command(msg):

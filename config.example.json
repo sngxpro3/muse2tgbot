@@ -1,1 +1,44 @@
-{"ad_keywords": [], "block_links_from_new": true, "faq": {"下载地址": "见频道置顶帖的下载按钮。", "怎么安装": "下载 IPA 后用签名工具自签安装，详见置顶教程。"}, "owner_ids": [123456789], "targets": [{"chat_id": "@your_channel", "name": "我的频道"}, {"chat_id": -1001234567890, "name": "我的群组"}], "timezone_offset_hours": 8, "verify_enabled": true, "verify_timeout_min": 10, "welcome_text": "欢迎 {name} 加入！请先看置顶公告，有问题直接问。", "ad_whitelist": []}
+{
+ "ad_keywords": [],
+ "block_links_from_new": true,
+ "faq": {
+  "下载地址": "见频道置顶帖的下载按钮。",
+  "怎么安装": "下载 IPA 后用签名工具自签安装，详见置顶教程。"
+ },
+ "owner_ids": [
+  123456789
+ ],
+ "targets": [
+  {
+   "chat_id": "@your_channel",
+   "name": "我的频道"
+  },
+  {
+   "chat_id": -1001234567890,
+   "name": "我的群组"
+  }
+ ],
+ "timezone_offset_hours": 8,
+ "verify_enabled": true,
+ "verify_timeout_min": 10,
+ "welcome_text": "欢迎 {name} 加入！请先看置顶公告，有问题直接问。",
+ "ad_whitelist": [],
+ "flood_limit": 8,
+ "flood_mute_min": 10,
+ "repeat_limit": 4,
+ "warn_limit": 3,
+ "delete_service_msgs": true,
+ "block_forward_channel": false,
+ "night_mode": {
+  "enabled": false,
+  "start": 0,
+  "end": 6
+ },
+ "locks": {
+  "sticker": false,
+  "animation": false,
+  "voice": false,
+  "video_note": false
+ },
+ "rules_text": ""
+}
