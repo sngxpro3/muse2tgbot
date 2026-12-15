@@ -441,7 +441,7 @@ def handle_group_message(msg):
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
     recent.append(msg["message_id"])
     del recent[:-200]
-    if is_owner(user.get("id")):
+    if is_owner(user.get("id")) or (msg.get("sender_chat") or {}).get("id") == chat_id:
         return
     # 夜间模式
     nm = CFG["night_mode"]
@@ -554,7 +554,8 @@ def handle_admin_command(msg):
                   "/delfaq", "/setwelcome", "/setrules", "/lock", "/unlock", "/night")
     if cmd not in owner_cmds:
         return False
-    if not is_owner(msg.get("from", {}).get("id")):
+    anon_admin = (msg.get("sender_chat") or {}).get("id") == chat_id
+    if not is_owner(msg.get("from", {}).get("id")) and not anon_admin:
         return True
 
     def save_cfg():
