@@ -329,6 +329,56 @@ def verify_timeout(chat_id, user_id, verify_msg_id):
         bump_stat("verify_kicked")
 
 
+
+# 内置广告词库（分类维护，config 的 ad_keywords 为额外补充，ad_whitelist 为豁免词）
+AD_LIBRARY = [
+    # 兼职刷单
+    "刷单", "兼职赚钱", "日赚", "日结兼职", "手机兼职", "在家赚钱", "躺赚", "稳赚不赔",
+    "零投资赚钱", "打字员兼职", "点赞赚钱", "做任务赚钱", "佣金日结", "招代理", "招募代理",
+    # 博彩赌博
+    "博彩", "网投", "投注平台", "真人娱乐", "百家乐", "老虎机", "棋牌游戏赚钱", "彩票预测",
+    "时时彩", "六合彩", "北京赛车", "幸运飞艇", "赌球", "外围盘", "上分下分", "bc平台",
+    # 加密货币/资金盘
+    "usdt兑换", "usdt出售", "u商", "搬砖套利", "合约带单", "跟单赚钱", "量化机器人赚钱",
+    "挖矿赚钱", "币圈带单", "资金盘", "跑分", "洗钱", "代收代付", "四件套", "银行卡收购",
+    # 引流加微
+    "加微信", "加我微信", "加v信", "加vx", "加qq群", "私聊我赚钱", "扫码进群赚钱", "进群领红包",
+    "免费领红包", "红包雨", "点击链接领取", "限时福利领取",
+    # 色情引流
+    "约炮", "裸聊", "成人视频", "色情直播", "同城约", "小姐上门", "外围女", "福利姬",
+    # 诈骗/黑产
+    "代充", "低价代充", "苹果id代充", "账号出售", "实名账号出售", "接码平台", "验证码接收",
+    "身份证办理", "学历办理", "征信修复", "贷款秒批", "无抵押贷款", "信用卡套现", "花呗套现",
+    "发票代开", "枪支出售", "迷药出售", "催情药", "监听软件出售", "定位找人", "开房记录查询",
+    # 推广营销
+    "推广赚钱", "引流软件", "群发软件", "协议号出售", "电报拉人", "tg拉人", "频道推广出售",
+    "粉丝出售", "点赞出售", "刷粉", "刷播放量",
+]
+AD_PATTERNS = [
+    re.compile(r"加[\s\-_.·]*[微vV][\s\-_.·]*信?", re.I),
+    re.compile(r"(日|月)赚[0-9一二三四五六七八九十百千+]+", re.I),
+    re.compile(r"(稳赚|保本|无风险).{0,6}(收益|赚钱|盈利)", re.I),
+    re.compile(r"(bit\.ly|t\.co|tinyurl|cutt\.ly|rebrand\.ly|shorturl|dwz\.cn|suo\.im)/", re.I),
+    re.compile(r"@\w{4,}\s*(赚钱|兼职|代理|推广|福利|红包)", re.I),
+]
+
+def normalize_text(text):
+    """去空格/标点/分隔符，统一小写，防变体绕过（如 刷-单、加 微 信）。"""
+    t = text.lower()
+    t = re.sub(r"[\s\-_.·•|/\\*+~～，。！？、；：【】()（）\[\]{}<>《》]", "", t)
+    return t
+
+def is_ad(text, cfg):
+    if not text:
+        return False
+    if any(w and w in text for w in cfg.get("ad_whitelist", [])):
+        return False
+    norm = normalize_text(text)
+    for kw in AD_LIBRARY + list(cfg.get("ad_keywords", [])):
+        if kw and normalize_text(kw) in norm:
+            return True
+    return any(p.search(text) for p in AD_PATTERNS)
+
 AD_LINK = re.compile(r"(https?://|t\.me/|www\.)", re.I)
 
 
@@ -342,10 +392,18 @@ def handle_group_message(msg):
         save_state()
     if is_owner(user.get("id")):
         return
-    # 广告关键词
-    if any(k and k in text for k in CFG["ad_keywords"]):
+    # 广告拦截：内置词库+自定义词+正则，归一化防变体；累计3次禁言1小时
+    if is_ad(text, CFG):
         api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
         bump_stat("ad_deleted")
+        strikes = STATE.setdefault("ad_strikes", {})
+        key = f"{chat_id}:{user.get('id')}"
+        strikes[key] = strikes.get(key, 0) + 1
+        save_state()
+        if strikes[key] >= 3:
+            restrict(chat_id, user.get("id"), until=int(time.time()) + 3600)
+            strikes[key] = 0
+            save_state()
         return
     # 新人 24h 内发链接
     if CFG["block_links_from_new"] and AD_LINK.search(text):
