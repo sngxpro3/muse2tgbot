@@ -729,7 +729,10 @@ def send_payload(chat_id, payload, extra_row=None):
 
 
 def api_post(body):
-    draft = {"target": {"name": str(body.get("chat_id")), "chat_id": body["chat_id"]},
+    # preview_messages 不需要 chat_id（样本发给 owner 私聊），须在取 chat_id 前处理
+    if not body.get("preview_messages") and "chat_id" not in body:
+        raise KeyError("chat_id")
+    draft = {"target": {"name": str(body.get("chat_id")), "chat_id": body.get("chat_id")},
              "text": body.get("text", ""), "photo": body.get("photo"), "document": body.get("document"), "thumbnail": body.get("thumbnail"),
              "buttons": body.get("buttons")}
     if body.get("schedule_at"):
