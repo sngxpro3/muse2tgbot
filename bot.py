@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""中文 Telegram 群管 + 发帖机器人（零依赖，Python 3.10+ 标准库）。
+
+功能：
+- 发帖：私聊机器人 /newpost，图文 + URL 按钮，预览后发布或定时
+- 群管：新人欢迎、入群验证（点按钮解除禁言）、广告/链接删除、关键词 FAQ
+- 管理命令（回复目标消息使用）：/pin 置顶 /del 删除 /mute 禁言 /kick 踢出
+- /myid 查看自己的 ID；群里发 /chatid 查看群 ID
+
+配置：复制 config.example.json 为 config.json 填写；token 只放环境变量 BOT_TOKEN。
+运行：BOT_TOKEN=xxx python3 bot.py
+
+对话发帖 API（可选）：设环境变量 POST_API_KEY 后开启 HTTP 接口，
+Muse 在对话里编辑确认后带 Bearer 密钥调用即可发布/编辑/删除/置顶。
+  POST /post   {"chat_id": "@频道", "text": "正文", "photo": "图片URL或file_id",
+                "buttons": [[{"text": "下载", "url": "https://..."}]],
+                "schedule_at": "2026-12-16 09:00"}   # schedule_at 可选
+  POST /edit   {"chat_id": ..., "message_id": 123, "text": "...", "buttons": [...]}
+  POST /delete {"chat_id": ..., "message_id": 123}
+  POST /pin    {"chat_id": ..., "message_id": 123}
+  GET  /health
+端口环境变量 POST_API_PORT（默认 8787）。对外暴露时请用 HTTPS 反代或防火墙限源。
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.request
+import urllib.error
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.json"
+STATE_PATH = BASE / "state.json"
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+API = f"https://api.telegram.org/bot{TOKEN}"
+
+DEFAULT_CONFIG = {
+    "owner_ids": [],            # 你的 Telegram 数字 ID（私聊机器人发 /myid 查看）
+    "targets": [],              # 发帖目标：[{"name": "频道", "chat_id": "@xxx 或 -100..."}]
+    "welcome_text": "欢迎 {name} 加入！请先看置顶公告，有问题直接问。",
+    "verify_enabled": True,     # 入群验证：新人先禁言，点按钮解除
+    "verify_timeout_min": 10,   # 超时未验证自动踢出（0 = 不踢）
+    "block_links_from_new": True,   # 入群 24 小时内发链接直接删
+    "ad_keywords": ["加微信", "兼职赚钱", "刷单", "博彩", "usdt兑换", "代充"],
+    "faq": {"怎么安装": "下载 IPA 后用签名工具自签安装，详见置顶教程。"},
+    "timezone_offset_hours": 8,
+}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    return cfg
+
+
+CFG = load_config()
+TZ = timezone(timedelta(hours=CFG["timezone_offset_hours"]))
+
+
+def load_state():
+    if STATE_PATH.exists():
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    return {"offset": 0, "scheduled": [], "joined_at": {}, "stats": {}}
+
+
+STATE = load_state()
+STATE_LOCK = threading.Lock()
+
+
+def save_state():
+    with STATE_LOCK:
+        STATE_PATH.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def api(method, **params):
+    data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
+    req = urllib.request.Request(f"{API}/{method}", data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=65) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="ignore")
+        print(f"[api] {method} HTTP {e.code}: {body[:300]}", flush=True)
+        return {"ok": False, "description": body}
+    except Exception as e:  # 网络抖动不退出
+        print(f"[api] {method} error: {e}", flush=True)
+        return {"ok": False, "description": str(e)}
+
+
+def send(chat_id, text, buttons=None, reply_to=None):
+    markup = {"inline_keyboard": buttons} if buttons else None
+    return api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+               reply_markup=markup, reply_parameters={"message_id": reply_to} if reply_to else None)
+
+def send_document_upload(chat_id, file_url, filename, caption="", buttons=None, thumbnail_url=None):
+    """服务器下载文件后以 multipart 上传给 Telegram（绕开 TG 抓 URL 失败）。"""
+    with urllib.request.urlopen(file_url, timeout=120) as r:
+        file_data = r.read()
+    thumb_data = None
+    if thumbnail_url:
+        try:
+            with urllib.request.urlopen(thumbnail_url, timeout=30) as r:
+                thumb_data = r.read()
+        except Exception:
+            thumb_data = None
+    boundary = uuid.uuid4().hex
+    parts = []
+    def field(name, value):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    def filefield(name, fname, data, ctype="application/octet-stream"):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n".encode() + data + b"\r\n")
+    field("chat_id", str(chat_id))
+    if caption:
+        field("caption", caption)
+        field("parse_mode", "HTML")
+    if buttons:
+        field("reply_markup", json.dumps({"inline_keyboard": buttons}))
+    filefield("document", filename, file_data)
+    if thumb_data:
+        filefield("thumbnail", "thumb.jpg", thumb_data, "image/jpeg")
+    parts.append(f"--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    req = urllib.request.Request(f"{API}/sendDocument", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
+
+
+def parse_buttons(text):
+    """按钮格式：一行一个，文字 - 链接；| 表示同行并排。返回 inline_keyboard 或 None。"""
+    rows = []
+    for line in text.strip().splitlines():
+        row = []
+        for part in line.split("|"):
+            m = re.match(r"\s*(.+?)\s*-\s*(https?://\S+|t\.me/\S+)\s*$", part)
+            if not m:
+                return None
+            url = m.group(2)
+            if url.startswith("t.me/"):
+                url = "https://" + url
+            row.append({"text": m.group(1).strip(), "url": url})
+        if row:
+            rows.append(row)
+    return rows or None
+
+
+def is_owner(user_id):
+    return user_id in CFG["owner_ids"]
+
+
+# ---------------- 发帖流程（私聊，状态机） ----------------
+DRAFTS = {}  # user_id -> {step, target, text, photo, buttons}
+
+
+def start_post(chat_id, user_id):
+    targets = CFG["targets"]
+    if not targets:
+        send(chat_id, "还没配置发帖目标。先在 config.json 的 targets 里填频道/群，"
+                      "或把机器人加进群后在群里发 /chatid 拿到 ID。")
+        return
+    if len(targets) == 1:
+        DRAFTS[user_id] = {"step": "content", "target": targets[0]}
+        send(chat_id, f"发到「{targets[0]['name']}」。现在发帖子内容：纯文字直接发；"
+                      "图文就发图片并在说明里写正文。")
+    else:
+        DRAFTS[user_id] = {"step": "target"}
+        btns = [[{"text": t["name"], "callback_data": f"tgt:{i}"}] for i, t in enumerate(targets)]
+        send(chat_id, "发到哪里？", buttons=btns)
+
+
+def publish(draft, when=None):
+    target = draft["target"]["chat_id"]
+    markup = {"inline_keyboard": draft["buttons"]} if draft.get("buttons") else None
+    if draft.get("document"):
+        r = api("sendDocument", chat_id=target, document=draft["document"],
+                thumbnail=draft.get("thumbnail"), caption=draft.get("text", ""),
+                parse_mode="HTML", reply_markup=markup)
+    elif draft.get("photo"):
+        r = api("sendPhoto", chat_id=target, photo=draft["photo"],
+                caption=draft.get("text", ""), parse_mode="HTML", reply_markup=markup)
+    else:
+        r = api("sendMessage", chat_id=target, text=draft.get("text", ""),
+                parse_mode="HTML", reply_markup=markup)
+    return r.get("ok", False), r
+
+
+def preview(chat_id, user_id):
+    d = DRAFTS[user_id]
+    d["step"] = "preview"
+    text = d.get("text", "")
+    if d.get("photo"):
+        api("sendPhoto", chat_id=chat_id, photo=d["photo"], caption=text,
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": d["buttons"]} if d.get("buttons") else None)
+    else:
+        send(chat_id, text, buttons=d.get("buttons"))
+    send(chat_id, "上面是预览。确认无误点发布，或定时发布（格式：明天 09:00 / 2026-12-16 09:00）。",
+         buttons=[[{"text": "✅ 立即发布", "callback_data": "pub:now"},
+                   {"text": "⏰ 定时发布", "callback_data": "pub:schedule"}],
+                  [{"text": "❌ 取消", "callback_data": "pub:cancel"}]])
+
+
+def parse_schedule(text):
+    now = datetime.now(TZ)
+    text = text.strip()
+    m = re.match(r"(今天|明天|后天)\s*(\d{1,2}):(\d{2})", text)
+    if m:
+        days = {"今天": 0, "明天": 1, "后天": 2}[m.group(1)]
+        dt = (now + timedelta(days=days)).replace(hour=int(m.group(2)),
+                                                  minute=int(m.group(3)), second=0, microsecond=0)
+        return dt if dt > now else None
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})", text)
+    if m:
+        dt = datetime(*[int(x) for x in m.groups()], tzinfo=TZ)
+        return dt if dt > now else None
+    return None
+
+
+def handle_draft(chat_id, user_id, msg):
+    d = DRAFTS.get(user_id)
+    if not d:
+        return False
+    step = d["step"]
+    if step == "content":
+        if msg.get("photo"):
+            d["photo"] = msg["photo"][-1]["file_id"]
+            d["text"] = msg.get("caption", "")
+        elif msg.get("text"):
+            d["text"] = msg["text"]
+        else:
+            send(chat_id, "请发文字，或带说明的图片。")
+            return True
+        d["step"] = "buttons"
+        send(chat_id, "内容收到。要加 URL 按钮就按下面格式发（可整段粘贴），不要按钮发「跳过」：\n\n"
+                      "⬇️ 下载 - https://example.com\n"
+                      "📖 说明 - https://example.com | 💬 频道 - https://t.me/example")
+        return True
+    if step == "buttons":
+        text = (msg.get("text") or "").strip()
+        if text in ("跳过", "无", "不要"):
+            d["buttons"] = None
+        else:
+            btns = parse_buttons(text)
+            if not btns:
+                send(chat_id, "按钮格式不对：一行一个「文字 - https://链接」，同行并排用 | 分隔。重新发，或发「跳过」。")
+                return True
+            d["buttons"] = btns
+        preview(chat_id, user_id)
+        return True
+    if step == "schedule":
+        dt = parse_schedule(msg.get("text") or "")
+        if not dt:
+            send(chat_id, "时间没看懂。发「明天 09:00」或「2026-12-16 09:00」，且要晚于现在。")
+            return True
+        STATE["scheduled"].append({"at": dt.timestamp(), "draft": d})
+        save_state()
+        DRAFTS.pop(user_id, None)
+        send(chat_id, f"⏰ 已定时：{dt.strftime('%Y-%m-%d %H:%M')} 发到「{d['target']['name']}」。")
+        return True
+    return False
+
+
+# ---------------- 群管 ----------------
+def restrict(chat_id, user_id, until=None):
+    perms = {"can_send_messages": False, "can_send_audios": False, "can_send_documents": False,
+             "can_send_photos": False, "can_send_videos": False, "can_send_video_notes": False,
+             "can_send_voice_notes": False, "can_send_polls": False,
+             "can_send_other_messages": False, "can_add_web_page_previews": False}
+    return api("restrictChatMember", chat_id=chat_id, user_id=user_id,
+               permissions=perms, until_date=until)
+
+
+def unrestrict(chat_id, user_id):
+    perms = {k: True for k in ("can_send_messages", "can_send_audios", "can_send_documents",
+                               "can_send_photos", "can_send_videos", "can_send_video_notes",
+                               "can_send_voice_notes", "can_send_polls",
+                               "can_send_other_messages", "can_add_web_page_previews",
+                               "can_invite_users")}
+    return api("restrictChatMember", chat_id=chat_id, user_id=user_id, permissions=perms)
+
+
+def bump_stat(key):
+    day = datetime.now(TZ).strftime("%Y-%m-%d")
+    STATE["stats"].setdefault(day, {})
+    STATE["stats"][day][key] = STATE["stats"][day].get(key, 0) + 1
+    save_state()
+
+
+def handle_new_members(msg):
+    chat_id = msg["chat"]["id"]
+    for u in msg.get("new_chat_members", []):
+        if u.get("is_bot"):
+            continue
+        STATE["joined_at"][f"{chat_id}:{u['id']}"] = time.time()
+        save_state()
+        bump_stat("joined")
+        name = u.get("first_name", "新朋友")
+        if CFG["verify_enabled"]:
+            restrict(chat_id, u["id"])
+            btns = [[{"text": "✅ 我是真人，点击验证", "callback_data": f"verify:{u['id']}"}]]
+            r = send(chat_id, f"欢迎 {name}！点下方按钮完成验证后即可发言。", buttons=btns)
+            if CFG["verify_timeout_min"] > 0 and r.get("ok"):
+                mid = r["result"]["message_id"]
+                threading.Timer(CFG["verify_timeout_min"] * 60,
+                                verify_timeout, args=(chat_id, u["id"], mid)).start()
+        else:
+            send(chat_id, CFG["welcome_text"].format(name=name))
+
+
+def verify_timeout(chat_id, user_id, verify_msg_id):
+    # 仍被禁言说明没验证：踢出（可重新加入）
+    r = api("getChatMember", chat_id=chat_id, user_id=user_id)
+    member = r.get("result", {})
+    if member.get("status") == "restricted" and not member.get("can_send_messages", True):
+        api("banChatMember", chat_id=chat_id, user_id=user_id,
+            until_date=int(time.time()) + 60)
+        api("deleteMessage", chat_id=chat_id, message_id=verify_msg_id)
+        bump_stat("verify_kicked")
+
+
+AD_LINK = re.compile(r"(https?://|t\.me/|www\.)", re.I)
+
+
+def handle_group_message(msg):
+    chat_id, user = msg["chat"]["id"], msg.get("from", {})
+    text = msg.get("text") or msg.get("caption") or ""
+    if msg.get("document"):
+        STATE["warehouse_last"] = {"chat_id": chat_id, "message_id": msg["message_id"],
+            "file_name": msg["document"].get("file_name", ""),
+            "file_size": msg["document"].get("file_size", 0)}
+        save_state()
+    if is_owner(user.get("id")):
+        return
+    # 广告关键词
+    if any(k and k in text for k in CFG["ad_keywords"]):
+        api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+        bump_stat("ad_deleted")
+        return
+    # 新人 24h 内发链接
+    if CFG["block_links_from_new"] and AD_LINK.search(text):
+        joined = STATE["joined_at"].get(f"{chat_id}:{user.get('id')}")
+        if joined and time.time() - joined < 86400:
+            api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+            bump_stat("link_deleted")
+            return
+    # FAQ 自动回复
+    for kw, answer in CFG["faq"].items():
+        if kw in text:
+            send(chat_id, answer, reply_to=msg["message_id"])
+            return
+
+
+def handle_admin_command(msg):
+    chat_id, text = msg["chat"]["id"], (msg.get("text") or "").strip()
+    reply = msg.get("reply_to_message")
+    cmd = text.split()[0].split("@")[0] if text else ""
+    if cmd == "/chatid":
+        send(chat_id, f"本群 ID：<code>{chat_id}</code>")
+        return True
+    if cmd not in ("/pin", "/del", "/mute", "/kick", "/unmute"):
+        return False
+    if not is_owner(msg.get("from", {}).get("id")):
+        return True
+    if not reply:
+        send(chat_id, "回复目标消息再发这个命令。")
+        return True
+    target_id = reply.get("from", {}).get("id")
+    if cmd == "/pin":
+        api("pinChatMessage", chat_id=chat_id, message_id=reply["message_id"])
+    elif cmd == "/del":
+        api("deleteMessage", chat_id=chat_id, message_id=reply["message_id"])
+    elif cmd == "/mute":
+        restrict(chat_id, target_id, until=int(time.time()) + 3600)
+        send(chat_id, "已禁言 1 小时。")
+    elif cmd == "/unmute":
+        unrestrict(chat_id, target_id)
+    elif cmd == "/kick":
+        api("banChatMember", chat_id=chat_id, user_id=target_id,
+            until_date=int(time.time()) + 60)
+    api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+    return True
+
+
+# ---------------- 回调与私聊 ----------------
+def handle_callback(cb):
+    data, user_id = cb.get("data", ""), cb["from"]["id"]
+    chat_id = cb["message"]["chat"]["id"]
+    api("answerCallbackQuery", callback_query_id=cb["id"])
+    if data.startswith("verify:"):
+        if int(data.split(":")[1]) == user_id:
+            unrestrict(chat_id, user_id)
+            api("deleteMessage", chat_id=chat_id, message_id=cb["message"]["message_id"])
+            name = cb["from"].get("first_name", "新朋友")
+            send(chat_id, CFG["welcome_text"].format(name=name))
+        return
+    if not is_owner(user_id):
+        return
+    if data.startswith(("cfm:", "cnc:")):
+        pid = data.split(":", 1)[1]
+        pend = STATE.get("pending", {}).pop(pid, None)
+        save_state()
+        if not pend:
+            send(chat_id, "这个样本已处理或已过期。")
+            return
+        if data.startswith("cnc:"):
+            for mid in pend["preview_ids"]:
+                api("deleteMessage", chat_id=chat_id, message_id=mid)
+            send(chat_id, "❌ 已取消，样本已删除。")
+            return
+        links = []
+        for target in pend["targets"]:
+            for payload in pend["messages"]:
+                ok, mid = send_payload(target, payload)
+                if ok and isinstance(target, str) and target.startswith("@"):
+                    links.append(f"https://t.me/{target[1:]}/{mid}")
+                elif not ok:
+                    send(chat_id, f"发布到 {target} 失败：{mid}")
+        for mid in pend["preview_ids"]:
+            api("deleteMessage", chat_id=chat_id, message_id=mid)
+        send(chat_id, "✅ 已发布到频道和群，样本已删除。\n" + "\n".join(links))
+        return
+    d = DRAFTS.get(user_id)
+    if data.startswith("tgt:") and d:
+        d["target"] = CFG["targets"][int(data.split(":")[1])]
+        d["step"] = "content"
+        send(chat_id, f"发到「{d['target']['name']}」。现在发帖子内容：纯文字直接发；图文发图片并在说明里写正文。")
+    elif data == "pub:now" and d:
+        ok, r = publish(d)
+        DRAFTS.pop(user_id, None)
+        send(chat_id, "✅ 已发布。" if ok else f"发布失败：{r.get('description', '')[:200]}")
+    elif data == "pub:schedule" and d:
+        d["step"] = "schedule"
+        send(chat_id, "发发布时间，如「明天 09:00」或「2026-12-16 09:00」。")
+    elif data == "pub:cancel":
+        DRAFTS.pop(user_id, None)
+        send(chat_id, "已取消。")
+
+
+HELP = ("🤖 群管+发帖机器人\n\n"
+        "/newpost 新建帖子（图文+按钮，可定时）\n"
+        "/scheduled 查看定时帖子\n"
+        "/stats 今日统计\n"
+        "/myid 查看我的 ID\n"
+        "群里：/chatid 查群 ID；回复消息发 /pin /del /mute /kick /unmute")
+
+
+def handle_private(msg):
+    chat_id, user_id = msg["chat"]["id"], msg["from"]["id"]
+    text = (msg.get("text") or "").strip()
+    if text == "/myid":
+        send(chat_id, f"你的 ID：<code>{user_id}</code>\n填进 config.json 的 owner_ids。")
+        return
+    if not is_owner(user_id):
+        send(chat_id, "这是私人管理机器人。")
+        return
+    if text in ("/start", "/help"):
+        send(chat_id, HELP)
+    elif text == "/newpost":
+        start_post(chat_id, user_id)
+    elif text == "/scheduled":
+        items = STATE["scheduled"]
+        if not items:
+            send(chat_id, "没有定时帖子。")
+        else:
+            lines = [f"• {datetime.fromtimestamp(i['at'], TZ).strftime('%m-%d %H:%M')} "
+                     f"→ {i['draft']['target']['name']}" for i in items]
+            send(chat_id, "⏰ 定时帖子：\n" + "\n".join(lines))
+    elif text == "/stats":
+        day = datetime.now(TZ).strftime("%Y-%m-%d")
+        s = STATE["stats"].get(day, {})
+        send(chat_id, f"📊 {day}：入群 {s.get('joined', 0)}，删广告 {s.get('ad_deleted', 0)}，"
+                      f"删新人链接 {s.get('link_deleted', 0)}，验证超时踢出 {s.get('verify_kicked', 0)}")
+    elif not handle_draft(chat_id, user_id, msg):
+        send(chat_id, HELP)
+
+
+# ---------------- 对话发帖 API（Muse 调用） ----------------
+POST_API_KEY = os.environ.get("POST_API_KEY", "").strip()
+POST_API_PORT = int(os.environ.get("POST_API_PORT", "8787"))
+
+def send_payload(chat_id, payload, extra_row=None):
+    """按 payload 发一条消息到 chat_id，返回 (ok, message_id或错误)。"""
+    buttons = [row[:] for row in payload.get("buttons") or []]
+    if extra_row:
+        buttons.append(extra_row)
+    markup = {"inline_keyboard": buttons} if buttons else None
+    if payload.get("copy_latest_warehouse"):
+        src = STATE.get("warehouse_last")
+        if not src:
+            return False, "仓库群暂无文件记录"
+        r = api("copyMessage", chat_id=chat_id, from_chat_id=src["chat_id"],
+                message_id=src["message_id"], caption=payload.get("text") or None,
+                parse_mode="HTML" if payload.get("text") else None, reply_markup=markup)
+    elif payload.get("document_upload_url"):
+        r = send_document_upload(chat_id, payload["document_upload_url"],
+            payload.get("filename", "file.ipa"), payload.get("text", ""), buttons or None)
+    elif payload.get("photo"):
+        r = api("sendPhoto", chat_id=chat_id, photo=payload["photo"],
+                caption=payload.get("text", ""), parse_mode="HTML", reply_markup=markup)
+    elif payload.get("document"):
+        r = api("sendDocument", chat_id=chat_id, document=payload["document"],
+                caption=payload.get("text", ""), parse_mode="HTML", reply_markup=markup)
+    else:
+        r = api("sendMessage", chat_id=chat_id, text=payload.get("text", ""),
+                parse_mode="HTML", reply_markup=markup)
+    if r.get("ok"):
+        return True, r["result"]["message_id"]
+    return False, str(r.get("description", ""))[:300]
+
+
+def api_post(body):
+    draft = {"target": {"name": str(body.get("chat_id")), "chat_id": body["chat_id"]},
+             "text": body.get("text", ""), "photo": body.get("photo"), "document": body.get("document"), "thumbnail": body.get("thumbnail"),
+             "buttons": body.get("buttons")}
+    if body.get("schedule_at"):
+        dt = parse_schedule(body["schedule_at"])
+        if not dt:
+            return 400, {"ok": False, "error": "schedule_at 格式应为 2026-12-16 09:00 或 明天 09:00"}
+        STATE["scheduled"].append({"at": dt.timestamp(), "draft": draft})
+        save_state()
+        return 200, {"ok": True, "scheduled_at": dt.strftime("%Y-%m-%d %H:%M")}
+    if body.get("preview_messages"):
+        owner = CFG["owner_ids"][0]
+        pid = uuid.uuid4().hex[:8]
+        preview_ids = []
+        msgs = body["preview_messages"]
+        for i, payload in enumerate(msgs):
+            extra = ([{"text": "✅ 确认发布到频道和群", "callback_data": f"cfm:{pid}"},
+                      {"text": "❌ 取消", "callback_data": f"cnc:{pid}"}]
+                     if i == len(msgs) - 1 else None)
+            ok, mid = send_payload(owner, payload, extra)
+            if not ok:
+                return 502, {"ok": False, "error": mid}
+            preview_ids.append(mid)
+        STATE.setdefault("pending", {})[pid] = {
+            "messages": msgs, "preview_ids": preview_ids,
+            "targets": body.get("targets") or [t["chat_id"] for t in CFG["targets"]]}
+        save_state()
+        return 200, {"ok": True, "preview_id": pid, "preview_message_ids": preview_ids}
+    if body.get("copy_latest_warehouse"):
+        src = STATE.get("warehouse_last")
+        if not src:
+            return 404, {"ok": False, "error": "仓库群暂无文件记录，先把文件发到仓库群"}
+        r = api("copyMessage", chat_id=body["chat_id"],
+                from_chat_id=src["chat_id"], message_id=src["message_id"],
+                caption=body.get("text") or None,
+                parse_mode="HTML" if body.get("text") else None,
+                reply_markup={"inline_keyboard": body["buttons"]} if body.get("buttons") else None)
+        if not r.get("ok"):
+            return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+        return 200, {"ok": True, "message_id": r["result"]["message_id"],
+                     "file_name": src.get("file_name"), "file_size": src.get("file_size")}
+    if body.get("copy_from"):
+        src = body["copy_from"]
+        r = api("copyMessage", chat_id=body["chat_id"],
+                from_chat_id=src["chat_id"], message_id=src["message_id"],
+                caption=body.get("text") or None,
+                parse_mode="HTML" if body.get("text") else None,
+                reply_markup={"inline_keyboard": body["buttons"]} if body.get("buttons") else None)
+        if not r.get("ok"):
+            return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+        return 200, {"ok": True, "message_id": r["result"]["message_id"]}
+    if body.get("document_upload_url"):
+        r = send_document_upload(body["chat_id"], body["document_upload_url"],
+            body.get("filename", "file.ipa"), body.get("text", ""),
+            body.get("buttons"), body.get("thumbnail"))
+        if not r.get("ok"):
+            return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+        return 200, {"ok": True, "message_id": r["result"]["message_id"],
+                     "chat_id": r["result"]["chat"]["id"]}
+    if body.get("media_group"):
+        media = []
+        for i, m in enumerate(body["media_group"]):
+            item = {"type": m["type"], "media": m["media"]}
+            if i == 0 and body.get("text"):
+                item["caption"] = body["text"]
+                item["parse_mode"] = "HTML"
+            media.append(item)
+        r = api("sendMediaGroup", chat_id=body["chat_id"], media=media)
+        if not r.get("ok"):
+            return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+        ids = [m["message_id"] for m in r["result"]]
+        if body.get("buttons"):
+            api("editMessageReplyMarkup", chat_id=body["chat_id"], message_id=ids[0],
+                reply_markup={"inline_keyboard": body["buttons"]})
+        return 200, {"ok": True, "message_ids": ids,
+                     "chat_id": r["result"][0]["chat"]["id"]}
+    ok, r = publish(draft)
+    if not ok:
+        return 502, {"ok": False, "error": r.get("description", "")[:300]}
+    return 200, {"ok": True, "message_id": r["result"]["message_id"],
+                 "chat_id": r["result"]["chat"]["id"]}
+
+
+def api_edit(body):
+    markup = {"inline_keyboard": body["buttons"]} if body.get("buttons") else None
+    if body.get("photo") or body.get("caption") is not None:
+        r = api("editMessageCaption", chat_id=body["chat_id"], message_id=body["message_id"],
+                caption=body.get("caption", body.get("text", "")), parse_mode="HTML",
+                reply_markup=markup)
+    else:
+        r = api("editMessageText", chat_id=body["chat_id"], message_id=body["message_id"],
+                text=body.get("text", ""), parse_mode="HTML", reply_markup=markup)
+    return (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
+
+
+class PostAPIHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"ok": True})
+        else:
+            self.reply(404, {"ok": False})
+
+    def do_POST(self):
+        if self.headers.get("Authorization") != f"Bearer {POST_API_KEY}":
+            self.reply(401, {"ok": False, "error": "unauthorized"})
+            return
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        except Exception:
+            self.reply(400, {"ok": False, "error": "invalid json"})
+            return
+        try:
+            if self.path == "/post":
+                code, obj = api_post(body)
+            elif self.path == "/edit":
+                code, obj = api_edit(body)
+            elif self.path == "/delete":
+                r = api("deleteMessage", chat_id=body["chat_id"], message_id=body["message_id"])
+                code, obj = (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
+            elif self.path == "/pin":
+                r = api("pinChatMessage", chat_id=body["chat_id"], message_id=body["message_id"])
+                code, obj = (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
+            else:
+                code, obj = 404, {"ok": False}
+        except KeyError as e:
+            code, obj = 400, {"ok": False, "error": f"missing field {e}"}
+        self.reply(code, obj)
+
+
+def start_post_api():
+    if not POST_API_KEY:
+        return
+    server = ThreadingHTTPServer(("0.0.0.0", POST_API_PORT), PostAPIHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"发帖 API 已开启：端口 {POST_API_PORT}", flush=True)
+
+
+def scheduler_loop():
+    while True:
+        now = time.time()
+        due = [i for i in STATE["scheduled"] if i["at"] <= now]
+        for item in due:
+            publish(item["draft"])
+            STATE["scheduled"].remove(item)
+            save_state()
+        time.sleep(20)
+
+
+def main():
+    if not TOKEN:
+        sys.exit("缺少环境变量 BOT_TOKEN。用法：BOT_TOKEN=你的token python3 bot.py")
+    me = api("getMe")
+    if not me.get("ok"):
+        sys.exit(f"token 无效或网络不通：{me.get('description', '')[:200]}")
+    print(f"机器人 @{me['result']['username']} 已启动", flush=True)
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    start_post_api()
+    offset = STATE.get("offset", 0)
+    while True:
+        r = api("getUpdates", offset=offset, timeout=50,
+                allowed_updates=["message", "callback_query"])
+        if not r.get("ok"):
+            time.sleep(3)
+            continue
+        for upd in r["result"]:
+            offset = upd["update_id"] + 1
+            STATE["offset"] = offset
+            try:
+                if "callback_query" in upd:
+                    handle_callback(upd["callback_query"])
+                elif "message" in upd:
+                    msg = upd["message"]
+                    if msg.get("new_chat_members"):
+                        handle_new_members(msg)
+                    elif msg["chat"]["type"] == "private":
+                        handle_private(msg)
+                    elif not handle_admin_command(msg):
+                        handle_group_message(msg)
+            except Exception as e:
+                print(f"[handle] error: {e}", flush=True)
+        save_state()
+
+
+if __name__ == "__main__":
+    main()
