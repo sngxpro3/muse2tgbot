@@ -1165,27 +1165,39 @@ def api_post(body):
                      "chat_id": r["result"]["chat"]["id"]}
     if body.get("media_group_warehouse_ids"):
         hist = {e["message_id"]: e for e in STATE.get("warehouse_history", [])}
+        wanted = list(dict.fromkeys(body["media_group_warehouse_ids"]))
+        missing = [i for i in wanted if i not in hist or not hist[i].get("file_id")]
+        if missing:
+            return 400, {"ok": False, "error": f"warehouse files missing file_id: {missing}"}
         body["media_group"] = [{"type": "document", "media": hist[i]["file_id"]}
-                               for i in body["media_group_warehouse_ids"] if i in hist and hist[i].get("file_id")]
-        if len(body["media_group"]) < 2:
-            return 400, {"ok": False, "error": "media_group needs >=2 warehouse files"}
+                               for i in wanted]
     if body.get("media_group"):
+        if not 2 <= len(body["media_group"]) <= 10:
+            return 400, {"ok": False,
+                         "error": f"media_group needs 2-10 files, got {len(body['media_group'])}"}
+        caption = body.get("text") or ""
+        if len(re.sub(r"<[^>]+>", "", caption)) > 1024:
+            return 400, {"ok": False, "error": "media_group caption exceeds 1024 characters"}
         media = []
         for i, m in enumerate(body["media_group"]):
             item = {"type": m["type"], "media": m["media"]}
-            if i == 0 and body.get("text"):
-                item["caption"] = body["text"]
+            if i == len(body["media_group"]) - 1 and caption:
+                item["caption"] = caption
                 item["parse_mode"] = "HTML"
             media.append(item)
         r = api("sendMediaGroup", chat_id=body["chat_id"], media=media)
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         ids = [m["message_id"] for m in r["result"]]
+        out = {"ok": True, "message_ids": ids,
+               "chat_id": r["result"][0]["chat"]["id"]}
         if body.get("buttons"):
-            api("editMessageReplyMarkup", chat_id=body["chat_id"], message_id=ids[0],
-                reply_markup={"inline_keyboard": body["buttons"]})
-        return 200, {"ok": True, "message_ids": ids,
-                     "chat_id": r["result"][0]["chat"]["id"]}
+            br = api("editMessageReplyMarkup", chat_id=body["chat_id"], message_id=ids[-1],
+                     reply_markup={"inline_keyboard": body["buttons"]})
+            out["buttons_ok"] = bool(br.get("ok"))
+            if not br.get("ok"):
+                out["buttons_error"] = str(br.get("description", ""))[:300]
+        return 200, out
     ok, r = publish(draft)
     if not ok:
         return 502, {"ok": False, "error": r.get("description", "")[:300]}
