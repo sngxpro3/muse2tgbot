@@ -462,7 +462,9 @@ def handle_group_message(msg):
     if msg.get("document"):
         STATE["warehouse_last"] = {"chat_id": chat_id, "message_id": msg["message_id"],
             "file_name": msg["document"].get("file_name", ""),
-            "file_size": msg["document"].get("file_size", 0)}
+            "file_size": msg["document"].get("file_size", 0),
+            "file_id": msg["document"].get("file_id", ""),
+            "caption": msg.get("caption", "")}
         save_state()
     # 记录最近消息 ID 供 /purge
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
@@ -1018,6 +1020,21 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                                           "stdout": r.stdout[-8000:], "stderr": r.stderr[-4000:]}
                     except subprocess.TimeoutExpired:
                         code, obj = 200, {"ok": False, "error": "timeout"}
+            elif self.path == "/warehouse":
+                src = STATE.get("warehouse_last")
+                if not src:
+                    code, obj = 404, {"ok": False, "error": "仓库群暂无文件记录"}
+                else:
+                    obj = {"ok": True, **{k: src.get(k) for k in
+                           ("file_name", "file_size", "caption", "message_id")}}
+                    if body.get("download") and src.get("file_id") and src.get("file_size", 0) <= 20*1024*1024:
+                        gf = api("getFile", file_id=src["file_id"])
+                        if gf.get("ok"):
+                            import urllib.request, base64 as _b64
+                            url = f"https://api.telegram.org/file/bot{TOKEN}/{gf['result']['file_path']}"
+                            with urllib.request.urlopen(url, timeout=120) as resp:
+                                obj["file_b64"] = _b64.b64encode(resp.read()).decode()
+                    code = 200
             elif self.path == "/pin":
                 r = api("pinChatMessage", chat_id=body["chat_id"], message_id=body["message_id"])
                 code, obj = (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
