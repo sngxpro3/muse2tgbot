@@ -473,7 +473,7 @@ def handle_group_message(msg):
                               "username": ((msg.get("forward_origin") or {}).get("chat") or {}).get("username", "")}
                              if msg.get("forward_origin") else None)}
         hist = STATE.setdefault("warehouse_history", [])
-        hist.append(STATE["warehouse_last"]); del hist[:-10]
+        hist.append(STATE["warehouse_last"]); del hist[:-200]
         save_state()
     # 记录最近消息 ID 供 /purge
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
@@ -905,8 +905,14 @@ def api_post(body):
             "targets": body.get("targets") or [t["chat_id"] for t in CFG["targets"]]}
         save_state()
         return 200, {"ok": True, "preview_id": pid, "preview_message_ids": preview_ids}
-    if body.get("copy_latest_warehouse"):
-        src = STATE.get("warehouse_last")
+    if body.get("copy_latest_warehouse") or body.get("copy_warehouse_message_id"):
+        if body.get("copy_warehouse_message_id"):
+            src = next((e for e in STATE.get("warehouse_history", [])
+                        if e.get("message_id") == body["copy_warehouse_message_id"]), None)
+            if not src:
+                return 404, {"ok": False, "error": "文件仓无此编号记录"}
+        else:
+            src = STATE.get("warehouse_last")
         if not src:
             return 404, {"ok": False, "error": "仓库群暂无文件记录，先把文件发到仓库群"}
         r = api("copyMessage", chat_id=body["chat_id"],
@@ -1030,12 +1036,20 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                     except subprocess.TimeoutExpired:
                         code, obj = 200, {"ok": False, "error": "timeout"}
             elif self.path == "/warehouse":
+                if body.get("mark_published"):
+                    for e in STATE.get("warehouse_history", []):
+                        if e.get("message_id") == body["mark_published"]:
+                            e["published"] = True
+                    save_state()
                 src = STATE.get("warehouse_last")
                 if not src:
                     code, obj = 404, {"ok": False, "error": "仓库群暂无文件记录"}
                 else:
                     obj = {"ok": True, **{k: src.get(k) for k in
-                           ("file_name", "file_size", "caption", "message_id", "forward_from")}}
+                           ("file_name", "file_size", "caption", "message_id", "forward_from")},
+                           "history": [{k: e.get(k) for k in
+                                        ("message_id", "file_name", "file_size", "forward_from", "published")}
+                                       for e in STATE.get("warehouse_history", [])]}
                     if body.get("download") and src.get("file_id") and src.get("file_size", 0) <= 20*1024*1024:
                         gf = api("getFile", file_id=src["file_id"])
                         if gf.get("ok"):
