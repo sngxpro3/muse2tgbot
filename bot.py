@@ -548,7 +548,7 @@ def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
             reply_to_message_id=reply_to, disable_web_page_preview=True)
     if auto_delete and r.get("ok"):
         mid = r["result"]["message_id"]
-        threading.Timer(60, lambda: api("deleteMessage", chat_id=chat_id, message_id=mid)).start()
+        threading.Timer(120, lambda: api("deleteMessage", chat_id=chat_id, message_id=mid)).start()
 
 def handle_group_message(msg):
     chat_id, user = msg["chat"]["id"], msg.get("from", {})
@@ -584,12 +584,14 @@ def handle_group_message(msg):
     if _q is not None:
         if _q:
             handle_search(chat_id, user.get("id", 0), _q, reply_to=msg["message_id"], auto_delete=True)
+            api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
         else:
             # 点菜单直接发出的无关键词 /search：引导补关键词，下一条消息即关键词
             STATE.setdefault("search_pending", {})[str(user.get("id", 0))] = time.time() + 60
             save_state()
-            r = api("sendMessage", chat_id=chat_id, reply_to_message_id=msg["message_id"],
+            r = api("sendMessage", chat_id=chat_id,
                     text="🔍 想找什么？直接发关键词给我（60 秒内有效），比如：getipa、推特、阅读")
+            api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
             if r.get("ok"):
                 _mid = r["result"]["message_id"]
                 threading.Timer(60, lambda: api("deleteMessage", chat_id=chat_id, message_id=_mid)).start()
@@ -600,6 +602,7 @@ def handle_group_message(msg):
     if _pend.get(_uid, 0) > time.time() and text.strip() and not text.strip().startswith("/"):
         del _pend[_uid]; save_state()
         handle_search(chat_id, user.get("id", 0), text.strip(), reply_to=msg["message_id"], auto_delete=True)
+        api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
         return
     # 记录最近消息 ID 供 /purge
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
