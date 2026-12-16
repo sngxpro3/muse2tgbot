@@ -202,10 +202,10 @@ def make_banner(title, sub, version='', category='', icon=None, file_type=None,
     img.convert('RGB').save(out, quality=92)
     return out
 
-def icon_from_appstore(name, country="cn"):
+def icon_from_appstore(name, country="us"):
     """按应用名查 App Store 官方图标（iTunes Search API，免key）。"""
     import urllib.request, urllib.parse, json as _json
-    for cc in (country, "us"):
+    for cc in (country, "cn"):
         try:
             q = urllib.parse.quote(name)
             url = f"https://itunes.apple.com/search?term={q}&entity=software&limit=5&country={cc}"
