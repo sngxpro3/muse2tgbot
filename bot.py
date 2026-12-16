@@ -111,12 +111,15 @@ def send(chat_id, text, buttons=None, reply_to=None):
     return api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
                reply_markup=markup, reply_parameters={"message_id": reply_to} if reply_to else None)
 
-def send_document_upload(chat_id, file_url, filename, caption="", buttons=None, thumbnail_url=None):
+def send_document_upload(chat_id, file_url, filename, caption="", buttons=None, thumbnail_url=None, thumbnail_b64=None):
     """服务器下载文件后以 multipart 上传给 Telegram（绕开 TG 抓 URL 失败）。"""
     with urllib.request.urlopen(file_url, timeout=120) as r:
         file_data = r.read()
     thumb_data = None
-    if thumbnail_url:
+    if thumbnail_b64:
+        import base64 as _b64
+        thumb_data = _b64.b64decode(thumbnail_b64)
+    if thumbnail_url and not thumb_data:
         try:
             with urllib.request.urlopen(thumbnail_url, timeout=30) as r:
                 thumb_data = r.read()
@@ -148,7 +151,41 @@ def send_document_upload(chat_id, file_url, filename, caption="", buttons=None, 
         return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
 
 
-def send_file_b64(chat_id, b64data, filename, caption="", buttons=None, kind="document"):
+def send_media_group_files(chat_id, files, caption="", buttons=None):
+    """多文件合集重传（带缩略图）：files=[{filename,data_b64,thumbnail_b64}]"""
+    import base64 as _b64
+    boundary = uuid.uuid4().hex
+    parts = []
+    def field(name, value):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    def filefield(name, fname, data, ctype="application/octet-stream"):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n".encode() + data + b"\r\n")
+    media = []
+    for i, f in enumerate(files):
+        item = {"type": "document", "media": f"attach://file{i}"}
+        if f.get("thumbnail_b64"):
+            item["thumbnail"] = f"attach://thumb{i}"
+        if i == len(files) - 1 and caption:
+            item["caption"] = caption
+            item["parse_mode"] = "HTML"
+        media.append(item)
+    field("chat_id", str(chat_id))
+    field("media", json.dumps(media))
+    for i, f in enumerate(files):
+        filefield(f"file{i}", f["filename"], _b64.b64decode(f["data_b64"]))
+        if f.get("thumbnail_b64"):
+            filefield(f"thumb{i}", "thumb.jpg", _b64.b64decode(f["thumbnail_b64"]), "image/jpeg")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"{API}/sendMediaGroup", data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
+
+
+def send_file_b64(chat_id, b64data, filename, caption="", buttons=None, kind="document", thumbnail_b64=None):
     """base64 文件直传 Telegram（横幅图/IPA 不经第三方图床）。"""
     import base64 as _b64
     file_data = _b64.b64decode(b64data)
@@ -163,6 +200,8 @@ def send_file_b64(chat_id, b64data, filename, caption="", buttons=None, kind="do
         field("reply_markup", json.dumps({"inline_keyboard": buttons}))
     ctype = "image/jpeg" if kind == "photo" else "application/octet-stream"
     parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{kind}\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n".encode() + file_data + b"\r\n")
+    if thumbnail_b64 and kind == "document":
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"thumbnail\"; filename=\"thumb.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode() + _b64.b64decode(thumbnail_b64) + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     method = "sendPhoto" if kind == "photo" else "sendDocument"
     req = urllib.request.Request(f"{API}/{method}", data=b"".join(parts),
@@ -1150,7 +1189,8 @@ def api_post(body):
         kind = "photo" if body.get("photo_b64") else "document"
         r = send_file_b64(body["chat_id"], body[kind + "_b64"],
             body.get("filename", "banner.jpg" if kind == "photo" else "file.ipa"),
-            body.get("text", ""), body.get("buttons"), kind=kind)
+            body.get("text", ""), body.get("buttons"), kind=kind,
+            thumbnail_b64=body.get("thumbnail_b64"))
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"],
@@ -1158,11 +1198,26 @@ def api_post(body):
     if body.get("document_upload_url"):
         r = send_document_upload(body["chat_id"], body["document_upload_url"],
             body.get("filename", "file.ipa"), body.get("text", ""),
-            body.get("buttons"), body.get("thumbnail"))
+            body.get("buttons"), body.get("thumbnail"),
+            thumbnail_b64=body.get("thumbnail_b64"))
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"],
                      "chat_id": r["result"]["chat"]["id"]}
+    if body.get("media_group_files"):
+        if not 2 <= len(body["media_group_files"]) <= 10:
+            return 400, {"ok": False, "error": "media_group_files needs 2-10 files"}
+        r = send_media_group_files(body["chat_id"], body["media_group_files"],
+                                   body.get("text", ""), body.get("buttons"))
+        if not r.get("ok"):
+            return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+        ids = [m["message_id"] for m in r["result"]]
+        out = {"ok": True, "message_ids": ids, "chat_id": r["result"][0]["chat"]["id"]}
+        if body.get("buttons"):
+            br = api("editMessageReplyMarkup", chat_id=body["chat_id"], message_id=ids[-1],
+                     reply_markup={"inline_keyboard": body["buttons"]})
+            out["buttons_ok"] = bool(br.get("ok"))
+        return 200, out
     if body.get("media_group_warehouse_ids"):
         hist = {e["message_id"]: e for e in STATE.get("warehouse_history", [])}
         wanted = list(dict.fromkeys(body["media_group_warehouse_ids"]))
@@ -1313,6 +1368,9 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                             e["published"] = True
                     save_state()
                 src = STATE.get("warehouse_last")
+                if body.get("message_id"):
+                    src = next((e for e in STATE.get("warehouse_history", [])
+                                if e.get("message_id") == body["message_id"]), src)
                 if not src:
                     code, obj = 404, {"ok": False, "error": "仓库群暂无文件记录"}
                 else:
