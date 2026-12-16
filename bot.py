@@ -463,6 +463,63 @@ def forward_source(msg):
     return {"title": chat.get("title", ""), "username": chat.get("username", "")}
 
 
+
+# ---------------- 频道搜索 ----------------
+SEARCH_ALIASES = {"推特": "x", "twitter": "x", "ins": "instagram", "哔咔": "pikapika",
+                  "b站": "bilibili", "哔哩哔哩": "bilibili", "微信": "wechat"}
+_search_last = {}
+
+def channel_index_add(message_id, title, text=""):
+    idx = STATE.setdefault("channel_index", [])
+    idx[:] = [e for e in idx if e.get("message_id") != message_id]
+    idx.append({"message_id": message_id, "title": title[:120], "text": text[:2000]})
+    del idx[:-1000]; save_state()
+
+def search_channel(query):
+    q = query.strip().lower()
+    q = SEARCH_ALIASES.get(q, q)
+    if not q:
+        return []
+    scored = []
+    for e in STATE.get("channel_index", []):
+        title = e.get("title", "").lower(); text = e.get("text", "").lower()
+        score = 0
+        if q in title: score += 10
+        if title.startswith(q): score += 5
+        if q in text: score += 2
+        for alias, real in SEARCH_ALIASES.items():
+            if alias in query and real in title: score += 8
+        if score:
+            scored.append((score, e["message_id"], e))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    seen, out = set(), []
+    for _, _, e in scored:
+        key = e.get("title", "")[:20]
+        if key in seen: continue
+        seen.add(key); out.append(e)
+        if len(out) >= 5: break
+    return out
+
+def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
+    now = time.time()
+    if now - _search_last.get(user_id, 0) < 10:
+        return
+    _search_last[user_id] = now
+    results = search_channel(query)
+    chan = CFG.get("search_channel", "@sngxpost").lstrip("@")
+    if results:
+        lines = [f"🔍 找到 {len(results)} 条「{query}」相关帖子："]
+        for e in results:
+            lines.append(f"• <a href=\"https://t.me/{chan}/{e['message_id']}\">{e['title']}</a>")
+        text = "\n".join(lines)
+    else:
+        text = f"🔍 没找到「{query}」相关帖子，换个关键词试试，或在群里 @少年歌行 请求发布。"
+    r = api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+            reply_to_message_id=reply_to, disable_web_page_preview=True)
+    if auto_delete and r.get("ok"):
+        mid = r["result"]["message_id"]
+        threading.Timer(60, lambda: api("deleteMessage", chat_id=chat_id, message_id=mid)).start()
+
 def handle_group_message(msg):
     chat_id, user = msg["chat"]["id"], msg.get("from", {})
     text = msg.get("text") or msg.get("caption") or ""
@@ -486,6 +543,17 @@ def handle_group_message(msg):
         hist = STATE.setdefault("warehouse_history", [])
         hist.append(STATE["warehouse_last"]); del hist[:-200]
         save_state()
+    # 频道搜索：/search 关键词 或 @机器人 关键词
+    _t = text.strip()
+    _bot = CFG.get("bot_username", "sngx_posting_bot")
+    _q = None
+    if _t.lower().startswith("/search"):
+        _q = _t[7:].strip().lstrip("@").replace(_bot, "").strip()
+    elif f"@{_bot}" in _t:
+        _q = _t.replace(f"@{_bot}", "").strip()
+    if _q:
+        handle_search(chat_id, user.get("id", 0), _q, reply_to=msg["message_id"], auto_delete=True)
+        return
     # 记录最近消息 ID 供 /purge
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
     recent.append(msg["message_id"])
@@ -745,6 +813,7 @@ HELP = """🤖 群管+发帖机器人
 /scheduled — 查看定时帖子
 /stats — 今日统计
 /myid — 查看我的 ID
+/search 关键词 — 搜索频道帖子（群里也可 @机器人 关键词）
 
 
 /chatid — 查看本群 ID
@@ -784,8 +853,10 @@ def set_bot_commands():
     {"command": "scheduled", "description": "查看定时帖子"},
     {"command": "stats", "description": "今日统计"},
     {"command": "myid", "description": "查看我的 ID"},
+    {"command": "search", "description": "搜索频道帖子"},
     ]
     group = [
+    {"command": "search", "description": "搜索频道帖子"},
     {"command": "chatid", "description": "查看本群 ID"},
     {"command": "rules", "description": "查看群规"},
     {"command": "report", "description": "举报（回复目标消息）"},
@@ -817,8 +888,11 @@ def handle_private(msg):
     if text == "/myid":
         send(chat_id, f"你的 ID：<code>{user_id}</code>\n填进 config.json 的 owner_ids。")
         return
+    if text.lower().startswith("/search"):
+        handle_search(chat_id, user_id, text[7:].strip())
+        return
     if not is_owner(user_id):
-        send(chat_id, "这是私人管理机器人。")
+        send(chat_id, "这是私人管理机器人。找频道帖子可用 /search 关键词。")
         return
     if text in ("/start", "/help"):
         send(chat_id, HELP)
@@ -988,6 +1062,10 @@ def api_post(body):
 
 def api_edit(body):
     markup = {"inline_keyboard": body["buttons"]} if body.get("buttons") else None
+    if body.get("buttons_only"):
+        r = api("editMessageReplyMarkup", chat_id=body["chat_id"],
+                message_id=body["message_id"], reply_markup=markup)
+        return (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
     if body.get("photo") or body.get("caption") is not None:
         r = api("editMessageCaption", chat_id=body["chat_id"], message_id=body["message_id"],
                 caption=body.get("caption", body.get("text", "")), parse_mode="HTML",
@@ -1028,6 +1106,16 @@ class PostAPIHandler(BaseHTTPRequestHandler):
         try:
             if self.path == "/post":
                 code, obj = api_post(body)
+                # 新帖自动登记搜索索引（仅频道帖）
+                try:
+                    if code == 200 and obj.get("message_id") and str(body.get("chat_id", "")).startswith("@"):
+                        import re as _re
+                        _plain = _re.sub(r"<[^>]+>", "", body.get("text", "")).strip()
+                        _title = _plain.split("\n")[0].strip() if _plain else body.get("filename", "")
+                        if _title and not _title.startswith("⬇️"):
+                            channel_index_add(obj["message_id"], _title, _plain)
+                except Exception:
+                    pass
             elif self.path == "/edit":
                 code, obj = api_edit(body)
             elif self.path == "/delete":
@@ -1046,6 +1134,10 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                                           "stdout": r.stdout[-8000:], "stderr": r.stderr[-4000:]}
                     except subprocess.TimeoutExpired:
                         code, obj = 200, {"ok": False, "error": "timeout"}
+            elif self.path == "/index":
+                for e in body.get("entries", []):
+                    channel_index_add(int(e["message_id"]), e.get("title", ""), e.get("text", ""))
+                code, obj = 200, {"ok": True, "indexed": len(STATE.get("channel_index", []))}
             elif self.path == "/warehouse":
                 if body.get("mark_published"):
                     for e in STATE.get("warehouse_history", []) + STATE.get("warehouse_log", []):
