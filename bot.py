@@ -551,8 +551,25 @@ def handle_group_message(msg):
         _q = _t[7:].strip().lstrip("@").replace(_bot, "").strip()
     elif f"@{_bot}" in _t:
         _q = _t.replace(f"@{_bot}", "").strip()
-    if _q:
-        handle_search(chat_id, user.get("id", 0), _q, reply_to=msg["message_id"], auto_delete=True)
+    if _q is not None:
+        if _q:
+            handle_search(chat_id, user.get("id", 0), _q, reply_to=msg["message_id"], auto_delete=True)
+        else:
+            # 点菜单直接发出的无关键词 /search：引导补关键词，下一条消息即关键词
+            STATE.setdefault("search_pending", {})[str(user.get("id", 0))] = time.time() + 60
+            save_state()
+            r = api("sendMessage", chat_id=chat_id, reply_to_message_id=msg["message_id"],
+                    text="🔍 想找什么？直接发关键词给我（60 秒内有效），比如：getipa、推特、阅读")
+            if r.get("ok"):
+                _mid = r["result"]["message_id"]
+                threading.Timer(60, lambda: api("deleteMessage", chat_id=chat_id, message_id=_mid)).start()
+        return
+    # 等待补关键词的用户：下一条纯文本即搜索词
+    _pend = STATE.get("search_pending", {})
+    _uid = str(user.get("id", 0))
+    if _pend.get(_uid, 0) > time.time() and text.strip() and not text.strip().startswith("/"):
+        del _pend[_uid]; save_state()
+        handle_search(chat_id, user.get("id", 0), text.strip(), reply_to=msg["message_id"], auto_delete=True)
         return
     # 记录最近消息 ID 供 /purge
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
@@ -889,7 +906,18 @@ def handle_private(msg):
         send(chat_id, f"你的 ID：<code>{user_id}</code>\n填进 config.json 的 owner_ids。")
         return
     if text.lower().startswith("/search"):
-        handle_search(chat_id, user_id, text[7:].strip())
+        _q = text[7:].strip()
+        if _q:
+            handle_search(chat_id, user_id, _q)
+        else:
+            STATE.setdefault("search_pending", {})[str(user_id)] = time.time() + 120
+            save_state()
+            send(chat_id, "🔍 想找什么？直接发关键词给我，比如：getipa、推特、阅读")
+        return
+    _pend = STATE.get("search_pending", {})
+    if _pend.get(str(user_id), 0) > time.time() and text and not text.startswith("/"):
+        del _pend[str(user_id)]; save_state()
+        handle_search(chat_id, user_id, text)
         return
     if not is_owner(user_id):
         send(chat_id, "这是私人管理机器人。找频道帖子可用 /search 关键词。")
