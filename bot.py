@@ -469,10 +469,27 @@ SEARCH_ALIASES = {"推特": "x", "twitter": "x", "ins": "instagram", "哔咔": "
                   "b站": "bilibili", "哔哩哔哩": "bilibili", "微信": "wechat"}
 _search_last = {}
 
+_INDEX_SKIP = ("getipa", "开源地址", "少年歌行频道", "宝藏频道", "下载 ipa", "下载ipa",
+               "设备与安装", "来源与致谢", "作者频道", "原频道", "t.me/", "github.com")
+
+def _index_subject(text):
+    lines = []
+    for ln in (text or "").split("\n"):
+        low = ln.strip().lower()
+        if not low or any(k in low for k in _INDEX_SKIP):
+            continue
+        lines.append(ln.strip())
+    return "\n".join(lines)[:1200]
+
 def channel_index_add(message_id, title, text=""):
+    subject = _index_subject(text)
+    desc = ""
+    for ln in subject.split("\n")[1:]:
+        if len(ln) >= 6:
+            desc = ln[:60]; break
     idx = STATE.setdefault("channel_index", [])
     idx[:] = [e for e in idx if e.get("message_id") != message_id]
-    idx.append({"message_id": message_id, "title": title[:120], "text": text[:2000]})
+    idx.append({"message_id": message_id, "title": title[:120], "text": subject, "desc": desc})
     del idx[:-1000]; save_state()
 
 def search_channel(query):
@@ -480,22 +497,30 @@ def search_channel(query):
     q = SEARCH_ALIASES.get(q, q)
     if not q:
         return []
+    import re as _re
+    ver_m = _re.search(r"v?\d+\.\d+(?:\.\d+)?", q)
+    ver = ver_m.group(0).lstrip("v") if ver_m else ""
+    name_q = _re.sub(r"v?\d+\.\d+(?:\.\d+)?", "", q).strip()
     scored = []
     for e in STATE.get("channel_index", []):
         title = e.get("title", "").lower(); text = e.get("text", "").lower()
         score = 0
-        if q in title: score += 10
-        if title.startswith(q): score += 5
-        if q in text: score += 2
+        if name_q and name_q in title: score += 10
+        if name_q and title.startswith(name_q): score += 5
+        if name_q and name_q in text: score += 2
         for alias, real in SEARCH_ALIASES.items():
             if alias in query and real in title: score += 8
-        if score:
+        if ver:
+            if ver in title: score += 20
+            elif name_q and score: score -= 5
+        if score > 0:
             scored.append((score, e["message_id"], e))
     scored.sort(key=lambda x: (-x[0], -x[1]))
+    # 同一软件多个主题帖：无版本号要求时只留编号最大（最新）一条
     seen, out = set(), []
     for _, _, e in scored:
-        key = e.get("title", "")[:20]
-        if key in seen: continue
+        key = _re.sub(r"[\s\-—vV]*\d+(\.\d+)+.*$", "", e.get("title", "")).strip().lower()[:24]
+        if not ver and key in seen: continue
         seen.add(key); out.append(e)
         if len(out) >= 5: break
     return out
@@ -508,10 +533,15 @@ def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
     results = search_channel(query)
     chan = CFG.get("search_channel", "@sngxpost").lstrip("@")
     if results:
-        lines = [f"🔍 找到 {len(results)} 条「{query}」相关帖子："]
+        blocks = [f"🔍 找到 {len(results)} 条「{query}」相关帖子"]
         for e in results:
-            lines.append(f"• <a href=\"https://t.me/{chan}/{e['message_id']}\">{e['title']}</a>")
-        text = "\n".join(lines)
+            desc = e.get("desc", "")
+            block = f"<b>📱 {e['title']}</b>"
+            if desc:
+                block += f"\n{desc}"
+            block += f"\n👉 <a href=\"https://t.me/{chan}/{e['message_id']}\">查看帖子</a>"
+            blocks.append(f"<blockquote>{block}</blockquote>")
+        text = "\n\n".join(blocks)
     else:
         text = f"🔍 没找到「{query}」相关帖子，换个关键词试试，或在群里 @少年歌行 请求发布。"
     r = api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
