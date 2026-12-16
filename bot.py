@@ -1163,6 +1163,12 @@ def api_post(body):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"],
                      "chat_id": r["result"]["chat"]["id"]}
+    if body.get("media_group_warehouse_ids"):
+        hist = {e["message_id"]: e for e in STATE.get("warehouse_history", [])}
+        body["media_group"] = [{"type": "document", "media": hist[i]["file_id"]}
+                               for i in body["media_group_warehouse_ids"] if i in hist and hist[i].get("file_id")]
+        if len(body["media_group"]) < 2:
+            return 400, {"ok": False, "error": "media_group needs >=2 warehouse files"}
     if body.get("media_group"):
         media = []
         for i, m in enumerate(body["media_group"]):
