@@ -201,3 +201,20 @@ def make_banner(title, sub, version='', category='', icon=None, file_type=None,
         d.text((84, 620), '少年歌行宝藏频道 @sngxpost', font=font(30), fill=(255, 255, 255, 150))
     img.convert('RGB').save(out, quality=92)
     return out
+
+def icon_from_appstore(name, country="cn"):
+    """按应用名查 App Store 官方图标（iTunes Search API，免key）。"""
+    import urllib.request, urllib.parse, json as _json
+    for cc in (country, "us"):
+        try:
+            q = urllib.parse.quote(name)
+            url = f"https://itunes.apple.com/search?term={q}&entity=software&limit=5&country={cc}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            data = _json.loads(urllib.request.urlopen(req, timeout=15).read())
+            for r in data.get("results", []):
+                art = r.get("artworkUrl512") or r.get("artworkUrl100")
+                if art:
+                    return icon_from_url(art.replace("512x512", "512x512"))
+        except Exception:
+            continue
+    return None

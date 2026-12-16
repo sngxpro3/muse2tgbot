@@ -174,6 +174,30 @@ def send_file_b64(chat_id, b64data, filename, caption="", buttons=None, kind="do
         return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
 
 
+def edit_media_photo(chat_id, message_id, b64data, caption="", buttons=None):
+    """替换已发消息的图片（editMessageMedia），caption 与按钮一并带上防清。"""
+    import base64 as _b64
+    file_data = _b64.b64decode(b64data)
+    boundary = uuid.uuid4().hex
+    parts = []
+    def field(name, value):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    media = {"type": "photo", "media": "attach://photo", "caption": caption, "parse_mode": "HTML"}
+    field("chat_id", str(chat_id)); field("message_id", str(message_id))
+    field("media", json.dumps(media, ensure_ascii=False))
+    if buttons:
+        field("reply_markup", json.dumps({"inline_keyboard": buttons}, ensure_ascii=False))
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"banner.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode() + file_data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"{API}/editMessageMedia", data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
+
+
 def parse_buttons(text):
     """按钮格式：一行一个，文字 - 链接；| 表示同行并排。返回 inline_keyboard 或 None。"""
     rows = []
@@ -1127,7 +1151,11 @@ def api_edit(body):
         r = api("editMessageReplyMarkup", chat_id=body["chat_id"],
                 message_id=body["message_id"], reply_markup=markup)
         return (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
-    if body.get("photo") or body.get("caption") is not None:
+    if body.get("photo_b64"):
+        import base64 as _b64
+        r = edit_media_photo(body["chat_id"], body["message_id"], body["photo_b64"],
+                             caption=body.get("caption", ""), buttons=body.get("buttons"))
+    elif body.get("photo") or body.get("caption") is not None:
         r = api("editMessageCaption", chat_id=body["chat_id"], message_id=body["message_id"],
                 caption=body.get("caption", body.get("text", "")), parse_mode="HTML",
                 reply_markup=markup)
