@@ -456,22 +456,33 @@ def is_ad(text, cfg):
 AD_LINK = re.compile(r"(https?://|t\.me/|www\.)", re.I)
 
 
+def forward_source(msg):
+    chat = msg.get("forward_from_chat") or (msg.get("forward_origin") or {}).get("chat") or {}
+    if not chat:
+        return None
+    return {"title": chat.get("title", ""), "username": chat.get("username", "")}
+
+
 def handle_group_message(msg):
     chat_id, user = msg["chat"]["id"], msg.get("from", {})
     text = msg.get("text") or msg.get("caption") or ""
     wh = CFG.get("warehouse_chat_id")
+    if wh is not None and chat_id == wh:
+        # 文件仓所有消息都留痕（文字/图片/视频/文件），方便排查与编号发布
+        kind = next((k for k in ("document", "photo", "video", "animation", "audio", "voice", "sticker") if msg.get(k)), "text")
+        log = STATE.setdefault("warehouse_log", [])
+        entry = {"message_id": msg["message_id"], "kind": kind,
+                 "text": (msg.get("text") or msg.get("caption") or "")[:4096],
+                 "forward_from": forward_source(msg), "published": False}
+        log[:] = [e for e in log if e.get("message_id") != msg["message_id"]] + [entry]
+        del log[:-200]; save_state()
     if msg.get("document") and (wh is None or chat_id == wh):
         STATE["warehouse_last"] = {"chat_id": chat_id, "message_id": msg["message_id"],
             "file_name": msg["document"].get("file_name", ""),
             "file_size": msg["document"].get("file_size", 0),
             "file_id": msg["document"].get("file_id", ""),
             "caption": msg.get("caption", ""),
-            "forward_from": ({"title": (msg.get("forward_from_chat") or {}).get("title", ""),
-                              "username": (msg.get("forward_from_chat") or {}).get("username", "")}
-                             if msg.get("forward_from_chat") else
-                             {"title": ((msg.get("forward_origin") or {}).get("chat") or {}).get("title", ""),
-                              "username": ((msg.get("forward_origin") or {}).get("chat") or {}).get("username", "")}
-                             if msg.get("forward_origin") else None)}
+            "forward_from": forward_source(msg)}
         hist = STATE.setdefault("warehouse_history", [])
         hist.append(STATE["warehouse_last"]); del hist[:-200]
         save_state()
@@ -1037,7 +1048,7 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                         code, obj = 200, {"ok": False, "error": "timeout"}
             elif self.path == "/warehouse":
                 if body.get("mark_published"):
-                    for e in STATE.get("warehouse_history", []):
+                    for e in STATE.get("warehouse_history", []) + STATE.get("warehouse_log", []):
                         if e.get("message_id") == body["mark_published"]:
                             e["published"] = True
                     save_state()
@@ -1047,6 +1058,7 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                 else:
                     obj = {"ok": True, **{k: src.get(k) for k in
                            ("file_name", "file_size", "caption", "message_id", "forward_from")},
+                           "log": STATE.get("warehouse_log", [])[-50:],
                            "history": [{k: e.get(k) for k in
                                         ("message_id", "file_name", "file_size", "forward_from", "published")}
                                        for e in STATE.get("warehouse_history", [])]}
