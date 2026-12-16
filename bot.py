@@ -516,6 +516,48 @@ def channel_index_add(message_id, title, text=""):
     idx.append({"message_id": message_id, "title": title[:120], "text": subject, "desc": desc})
     del idx[:-1000]; save_state()
 
+def channel_index_remove(message_id):
+    idx = STATE.get("channel_index", [])
+    kept = [e for e in idx if e.get("message_id") != message_id]
+    if len(kept) != len(idx):
+        STATE["channel_index"] = kept
+        save_state()
+        return True
+    return False
+
+def channel_index_prune():
+    """用频道公开预览页核对索引，删掉已被手动删除的帖子。
+    只有完整翻到最旧索引之前才执行删除，抓取失败/不完整时不动索引。"""
+    chan = CFG.get("search_channel", "@sngxpost").lstrip("@")
+    idx = STATE.get("channel_index", [])
+    if not idx:
+        return {"ok": True, "removed": [], "indexed": 0}
+    import re as _re
+    seen, before = set(), None
+    min_indexed = min(e["message_id"] for e in idx)
+    for _ in range(30):
+        url = f"https://t.me/s/{chan}" + (f"?before={before}" if before else "")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            html = r.read().decode("utf-8", "ignore")
+        ids = {int(x) for x in _re.findall(rf'data-post="{_re.escape(chan)}/(\d+)"', html)}
+        if not ids:
+            break
+        new_ids = ids - seen
+        seen |= ids
+        before = min(ids)
+        if before <= min_indexed or not new_ids:
+            break
+    else:
+        return {"ok": False, "error": "预览页翻页未完成，未清理索引", "indexed": len(idx)}
+    if not seen or min(seen) > min_indexed:
+        return {"ok": False, "error": "预览页未覆盖全部索引，未清理", "indexed": len(idx)}
+    removed = sorted(e["message_id"] for e in idx if e["message_id"] not in seen)
+    if removed:
+        STATE["channel_index"] = [e for e in idx if e["message_id"] in seen]
+        save_state()
+    return {"ok": True, "removed": removed, "indexed": len(STATE.get("channel_index", []))}
+
 def search_channel(query):
     q = query.strip().lower()
     q = SEARCH_ALIASES.get(q, q)
@@ -1207,9 +1249,23 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                     pass
             elif self.path == "/edit":
                 code, obj = api_edit(body)
+                try:
+                    _raw = body.get("caption") or body.get("text") or ""
+                    if code == 200 and _raw and any(
+                            e.get("message_id") == body.get("message_id")
+                            for e in STATE.get("channel_index", [])):
+                        import re as _re
+                        _plain = _re.sub(r"<[^>]+>", "", _raw).strip()
+                        _title = _plain.split("\n")[0].strip() if _plain else ""
+                        if _title and not _title.startswith("⬇️"):
+                            channel_index_add(body["message_id"], _title, _plain)
+                except Exception:
+                    pass
             elif self.path == "/delete":
                 r = api("deleteMessage", chat_id=body["chat_id"], message_id=body["message_id"])
                 code, obj = (200, {"ok": True}) if r.get("ok") else (502, {"ok": False, "error": r.get("description", "")[:300]})
+                if code == 200:
+                    channel_index_remove(body["message_id"])
             elif self.path == "/exec":
                 # 远程运维：持 POST_API_KEY 才能调用（等同 SSH 权限，密钥勿泄露）
                 cmd = str(body.get("cmd", ""))[:4000]
@@ -1224,6 +1280,11 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                     except subprocess.TimeoutExpired:
                         code, obj = 200, {"ok": False, "error": "timeout"}
             elif self.path == "/index":
+                if body.get("prune"):
+                    obj = channel_index_prune()
+                    code = 200 if obj.get("ok") else 502
+                    self.reply(code, obj)
+                    return
                 for e in body.get("entries", []):
                     channel_index_add(int(e["message_id"]), e.get("title", ""), e.get("text", ""))
                 code, obj = 200, {"ok": True, "indexed": len(STATE.get("channel_index", []))}
