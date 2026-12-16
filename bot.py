@@ -459,12 +459,21 @@ AD_LINK = re.compile(r"(https?://|t\.me/|www\.)", re.I)
 def handle_group_message(msg):
     chat_id, user = msg["chat"]["id"], msg.get("from", {})
     text = msg.get("text") or msg.get("caption") or ""
-    if msg.get("document"):
+    wh = CFG.get("warehouse_chat_id")
+    if msg.get("document") and (wh is None or chat_id == wh):
         STATE["warehouse_last"] = {"chat_id": chat_id, "message_id": msg["message_id"],
             "file_name": msg["document"].get("file_name", ""),
             "file_size": msg["document"].get("file_size", 0),
             "file_id": msg["document"].get("file_id", ""),
-            "caption": msg.get("caption", "")}
+            "caption": msg.get("caption", ""),
+            "forward_from": ({"title": (msg.get("forward_from_chat") or {}).get("title", ""),
+                              "username": (msg.get("forward_from_chat") or {}).get("username", "")}
+                             if msg.get("forward_from_chat") else
+                             {"title": ((msg.get("forward_origin") or {}).get("chat") or {}).get("title", ""),
+                              "username": ((msg.get("forward_origin") or {}).get("chat") or {}).get("username", "")}
+                             if msg.get("forward_origin") else None)}
+        hist = STATE.setdefault("warehouse_history", [])
+        hist.append(STATE["warehouse_last"]); del hist[:-10]
         save_state()
     # 记录最近消息 ID 供 /purge
     recent = STATE.setdefault("recent_msgs", {}).setdefault(str(chat_id), [])
@@ -1026,7 +1035,7 @@ class PostAPIHandler(BaseHTTPRequestHandler):
                     code, obj = 404, {"ok": False, "error": "仓库群暂无文件记录"}
                 else:
                     obj = {"ok": True, **{k: src.get(k) for k in
-                           ("file_name", "file_size", "caption", "message_id")}}
+                           ("file_name", "file_size", "caption", "message_id", "forward_from")}}
                     if body.get("download") and src.get("file_id") and src.get("file_size", 0) <= 20*1024*1024:
                         gf = api("getFile", file_id=src["file_id"])
                         if gf.get("ok"):
