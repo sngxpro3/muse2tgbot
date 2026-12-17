@@ -1,5 +1,11 @@
 # muse2tgbot · Muse 托管 TG 发布机器人
 
+> 📢 **欢迎加入少年歌行 Telegram 频道：[@sngxpost](https://t.me/sngxpost)**
+>
+> 频道持续更新 iOS 开源项目、IPA 分享、工具资讯与教程，点链接或扫码即可加入，欢迎来玩！
+>
+> <img src="tg-channel-qr.png" alt="少年歌行 Telegram 频道二维码 @sngxpost" width="220">
+
 用自然语言对话驱动 Telegram 频道/群组发帖与群管的完整方案：你在 Muse 里丢一个链接或文件，Muse 负责查证、做主题横幅图、写引用块正文，先把样本发到你与机器人的私聊，你在 Telegram 里点「✅ 确认发布」即可发布到频道和群组，不用来回切换 App。
 
 ```
