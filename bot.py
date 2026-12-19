@@ -629,7 +629,7 @@ def search_channel(query):
         title = e.get("title", "").lower(); text = e.get("text", "").lower()
         score = 0
         if name_q and name_q in title: score += 10
-        if name_q and title.startswith(name_q): score += 5
+        if name_q and _re.sub(r"^[^0-9a-zA-Z\u4e00-\u9fff]+", "", title).startswith(name_q): score += 5
         if name_q and name_q in text: score += 2
         for alias, real in SEARCH_ALIASES.items():
             if alias in query and real in title: score += 8
@@ -642,11 +642,34 @@ def search_channel(query):
     # 同一软件多个主题帖：无版本号要求时只留编号最大（最新）一条
     seen, out = set(), []
     for _, _, e in scored:
-        key = _re.sub(r"[\s\-—vV]*\d+(\.\d+)+.*$", "", e.get("title", "")).strip().lower()[:24]
+        _t = _re.sub(r"^[^0-9a-zA-Z\u4e00-\u9fff]+", "", e.get("title", ""))
+        key = _re.sub(r"[\s\-—vV]*\d+(\.\d+)+.*$", "", _t).strip().lower()[:24]
         if not ver and key in seen: continue
         seen.add(key); out.append(e)
         if len(out) >= 5: break
     return out
+
+def schedule_auto_delete(chat_id, message_id, delay):
+    """Persisted auto-delete: survives bot restart (restored on startup)."""
+    q = STATE.setdefault("auto_delete_queue", [])
+    q[:] = [e for e in q if not (e.get("chat_id")==chat_id and e.get("message_id")==message_id)]
+    q.append({"chat_id": chat_id, "message_id": message_id, "at": time.time()+delay})
+    del q[:-200]; save_state()
+    def _run():
+        api("deleteMessage", chat_id=chat_id, message_id=message_id)
+        STATE["auto_delete_queue"] = [e for e in STATE.get("auto_delete_queue",[]) if not (e.get("chat_id")==chat_id and e.get("message_id")==message_id)]
+        save_state()
+    threading.Timer(delay, _run).start()
+
+def restore_auto_deletes():
+    for e in list(STATE.get("auto_delete_queue", [])):
+        delay = max(0, e.get("at",0)-time.time())
+        cid, mid = e.get("chat_id"), e.get("message_id")
+        def _run(cid=cid, mid=mid):
+            api("deleteMessage", chat_id=cid, message_id=mid)
+            STATE["auto_delete_queue"] = [x for x in STATE.get("auto_delete_queue",[]) if not (x.get("chat_id")==cid and x.get("message_id")==mid)]
+            save_state()
+        threading.Timer(delay, _run).start()
 
 def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
     now = time.time()
@@ -668,11 +691,11 @@ def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
         text = "\n\n".join(blocks)
     else:
         text = f"🔍 没找到「{query}」相关帖子，换个关键词试试，或在群里 @少年歌行 请求发布。"
+    # 不引用用户消息：其命令/关键词会被立即删除，引用会变成「已删除消息」
     r = api("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
-            reply_to_message_id=reply_to, disable_web_page_preview=True)
+            disable_web_page_preview=True)
     if auto_delete and r.get("ok"):
-        mid = r["result"]["message_id"]
-        threading.Timer(120, lambda: api("deleteMessage", chat_id=chat_id, message_id=mid)).start()
+        schedule_auto_delete(chat_id, r["result"]["message_id"], 120)
 
 def handle_group_message(msg):
     chat_id, user = msg["chat"]["id"], msg.get("from", {})
@@ -718,13 +741,19 @@ def handle_group_message(msg):
             api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
             if r.get("ok"):
                 _mid = r["result"]["message_id"]
-                threading.Timer(60, lambda: api("deleteMessage", chat_id=chat_id, message_id=_mid)).start()
+                STATE.setdefault("search_prompt", {})[str(user.get("id", 0))] = {"chat_id": chat_id, "message_id": _mid}
+                save_state()
+                schedule_auto_delete(chat_id, _mid, 60)
         return
     # 等待补关键词的用户：下一条纯文本即搜索词
     _pend = STATE.get("search_pending", {})
     _uid = str(user.get("id", 0))
     if _pend.get(_uid, 0) > time.time() and text.strip() and not text.strip().startswith("/"):
-        del _pend[_uid]; save_state()
+        del _pend[_uid]
+        _prompt = STATE.get("search_prompt", {}).pop(_uid, None)
+        save_state()
+        if _prompt:
+            api("deleteMessage", chat_id=_prompt["chat_id"], message_id=_prompt["message_id"])
         handle_search(chat_id, user.get("id", 0), text.strip(), reply_to=msg["message_id"], auto_delete=True)
         api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
         return
@@ -1503,6 +1532,7 @@ def main():
     global BOT_USERNAME
     BOT_USERNAME = me["result"]["username"]
     set_bot_commands()
+    restore_auto_deletes()
     print(f"机器人 @{BOT_USERNAME} 已启动", flush=True)
     threading.Thread(target=scheduler_loop, daemon=True).start()
     start_post_api()
