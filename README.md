@@ -30,9 +30,19 @@
 
 样本先发到机器人私聊，最后一条带「✅ 确认发布到频道和群 / ❌ 取消」按钮。点确认自动发布并删除样本、回正式帖链接；点取消删除样本。
 
-### 大文件通道
+### 大文件通道（文件仓）
 
-机器人上传上限 50MB。更大的文件先发到一个「仓库群」，机器人自动记录最新文件，发布时用 copyMessage 复制到频道（上限 2GB），无需消息链接，普通群组即可。
+机器人上传上限 50MB。更大的文件先发到一个「文件仓」群（config 填 `warehouse_chat_id`），机器人自动记录每条消息（保留最近 200 条，含转发来源），发布时按消息编号用 copyMessage 复制到频道（上限 2GB），无需消息链接，普通群组即可；多文件可合并为一个媒体组气泡（2–10 个，说明与按钮落在最后一项）。文件仓接口可查最新/历史、标记已发布、下载 ≤20MB 文件回本地解析。
+
+### 频道搜索
+
+群里或私聊发 `/search 关键词`（或 `@机器人 关键词`）搜频道已发布帖子：新帖自动入索引（只索引标题与功能简介，同软件多版本只显示最新），支持别名（如推特→X），最多 5 条；群里命令与结果自动清理，不刷屏。公开频道名取 config 的 `search_channel`，不填则用 `targets` 中第一个 `@` 目标。
+
+### 发帖可靠性
+
+- 正文 `text` / `caption` 两字段等价兼容；主贴正文为空直接拒绝发送，杜绝无字主贴。
+- 文件帖可带 logo 缩略图，接口返回 `thumbnail_ok` 供调用方验证缩略图是否真正生效。
+- 频道帖自动同步到关联讨论群的消息（Telegram 官方同步账号）不走群管审核，避免媒体组误触发防刷屏；管理员处置通知 5 分钟后自动删除，保持群内纯净。
 
 ### 群管
 
@@ -82,8 +92,13 @@ curl https://bot.example.com/health   # 返回 {"ok": true} 即成功
 | `GET /health` | 健康检查（免鉴权） |
 | `POST /post` | 发帖：`chat_id`、`text`（HTML）、`photo`、`document`、`buttons`（inline keyboard 行）、`schedule_at`（定时） |
 | `POST /post` + `document_upload_url` + `filename` | 服务器下载文件后上传挂载（≤50MB；Telegram 抓不了 GitHub 等重定向链接时用这个） |
-| `POST /post` + `copy_latest_warehouse: true` | 复制仓库群最新文件到目标（大文件通道，返回文件名/大小） |
+| `POST /post` + `photo_b64` / `document_b64` | base64 直传图片/文件（≤50MB；`document_b64` 可带 `thumbnail_b64` 缩略图，返回 `thumbnail_ok`） |
+| `POST /post` + `copy_latest_warehouse: true` / `copy_warehouse_message_id` | 复制文件仓最新/指定编号文件到目标（大文件通道） |
+| `POST /post` + `media_group_warehouse_ids` / `media_group_files` | 多文件合并一个媒体组气泡（说明与按钮在最后一项） |
 | `POST /post` + `copy_from` | 复制指定源消息 |
+| `POST /warehouse` | 查文件仓最新/历史/日志、`download` 拉回 ≤20MB 文件、`mark_published` 标记已发布 |
+| `POST /index` | 频道搜索索引维护（补录条目、`prune` 清理已删帖） |
+| `POST /exec` | 服务器命令执行（Bearer 鉴权，等效 SSH；请妥善保管密钥） |
 | `POST /post` + `preview_messages` | 样本预览：消息数组先发 owner 私聊，末条带确认/取消按钮，确认后发到 `targets` 并删样本 |
 | `POST /edit` | 编辑已发消息的文字/说明与按钮 |
 | `POST /delete` / `POST /pin` | 删除 / 置顶消息 |
@@ -92,7 +107,7 @@ curl https://bot.example.com/health   # 返回 {"ok": true} 即成功
 
 ## 配置
 
-`config.json` 字段：`owner_ids`、`targets`、`welcome_text`、`verify_enabled`、`verify_timeout_min`、`ad_keywords`、`block_links_from_new`、`faq`、`timezone_offset_hours`。改完重启服务生效。更新机器人代码时重跑 `install.sh` 不会覆盖已有配置与密钥。
+`config.json` 字段：`owner_ids`、`targets`、`search_channel`（频道搜索的公开频道，不填取 targets 第一个 @ 目标）、`bot_username`（不填启动时自动获取）、`warehouse_chat_id`（文件仓群 ID）、`welcome_text`、`verify_enabled`、`verify_timeout_min`、`ad_keywords`、`block_links_from_new`、`faq`、`timezone_offset_hours`。横幅图 `banner.py` 的频道签名通过 `make_banner(..., signature='我的频道 @mychannel')` 传入，不传不画。安装脚本的 Nginx 模板已含 `client_max_body_size 64m`，base64 直传大文件不会被 413 拦截。改完重启服务生效。更新机器人代码时重跑 `install.sh` 不会覆盖已有配置与密钥。
 
 ## 安全
 

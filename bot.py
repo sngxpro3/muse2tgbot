@@ -61,7 +61,11 @@ DEFAULT_CONFIG = {
     "night_mode": {"enabled": False, "start": 0, "end": 6},  # 夜间禁言时段（本地时）
     "locks": {"sticker": False, "animation": False, "voice": False, "video_note": False},
     "rules_text": "",
+    "search_channel": "",       # 频道搜索/索引的公开频道 @用户名（空=取 targets 中第一个 @ 目标）
+    "bot_username": "",         # 机器人用户名（空=启动时 getMe 自动获取）
+    "warehouse_chat_id": None,  # 文件仓群 ID（大文件 copy 通道，群里发 /chatid 查看）
 }
+BOT_USERNAME = ""  # main() 里 getMe 后填充
 
 
 def load_config():
@@ -72,6 +76,18 @@ def load_config():
 
 
 CFG = load_config()
+
+
+def channel_name():
+    """公开频道用户名（不带 @）：优先 search_channel，否则取 targets 第一个 @ 目标。"""
+    chan = str(CFG.get("search_channel") or "").lstrip("@")
+    if chan:
+        return chan
+    for t in CFG.get("targets", []):
+        cid = t.get("chat_id") if isinstance(t, dict) else t
+        if isinstance(cid, str) and cid.startswith("@"):
+            return cid.lstrip("@")
+    return ""
 TZ = timezone(timedelta(hours=CFG["timezone_offset_hours"]))
 
 
@@ -567,7 +583,9 @@ def channel_index_remove(message_id):
 def channel_index_prune():
     """用频道公开预览页核对索引，删掉已被手动删除的帖子。
     只有完整翻到最旧索引之前才执行删除，抓取失败/不完整时不动索引。"""
-    chan = CFG.get("search_channel", "@sngxpost").lstrip("@")
+    chan = channel_name()
+    if not chan:
+        return {"ok": True, "removed": [], "indexed": 0, "note": "未配置公开频道，跳过索引清理"}
     idx = STATE.get("channel_index", [])
     if not idx:
         return {"ok": True, "removed": [], "indexed": 0}
@@ -636,7 +654,7 @@ def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
         return
     _search_last[user_id] = now
     results = search_channel(query)
-    chan = CFG.get("search_channel", "@sngxpost").lstrip("@")
+    chan = channel_name()
     if results:
         blocks = [f"🔍 找到 {len(results)} 条「{query}」相关帖子"]
         for e in results:
@@ -644,7 +662,8 @@ def handle_search(chat_id, user_id, query, reply_to=None, auto_delete=False):
             block = f"<b>📱 {e['title']}</b>"
             if desc:
                 block += f"\n{desc}"
-            block += f"\n👉 <a href=\"https://t.me/{chan}/{e['message_id']}\">查看帖子</a>"
+            if chan:
+                block += f"\n👉 <a href=\"https://t.me/{chan}/{e['message_id']}\">查看帖子</a>"
             blocks.append(f"<blockquote>{block}</blockquote>")
         text = "\n\n".join(blocks)
     else:
@@ -680,7 +699,7 @@ def handle_group_message(msg):
         save_state()
     # 频道搜索：/search 关键词 或 @机器人 关键词
     _t = text.strip()
-    _bot = CFG.get("bot_username", "sngx_posting_bot")
+    _bot = CFG.get("bot_username") or BOT_USERNAME
     _q = None
     if _t.lower().startswith("/search"):
         _q = _t[7:].strip().lstrip("@").replace(_bot, "").strip()
@@ -715,6 +734,9 @@ def handle_group_message(msg):
     del recent[:-200]
     if is_owner(user.get("id")) or (msg.get("sender_chat") or {}).get("id") == chat_id:
         return
+    # 频道同步到关联群的消息（777000/is_automatic_forward）不走群管，避免媒体组合集误触发防刷屏
+    if user.get("id") == 777000 or msg.get("is_automatic_forward"):
+        return
     # 夜间模式
     nm = CFG["night_mode"]
     if nm.get("enabled"):
@@ -747,7 +769,10 @@ def handle_group_message(msg):
         api("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
         restrict(chat_id, uid, until=int(now) + CFG["flood_mute_min"] * 60)
         hist.clear(); save_state()
-        send(chat_id, f"🚫 {user.get('first_name','')} 刷屏，已禁言 {CFG['flood_mute_min']} 分钟。")
+        _nr = send(chat_id, f"🚫 {user.get('first_name','')} 刷屏，已禁言 {CFG['flood_mute_min']} 分钟。")
+        if _nr.get("ok"):  # 管理员提示 5 分钟后自动删除，保持群内纯净
+            _nmid = _nr["result"]["message_id"]
+            threading.Timer(300, lambda: api("deleteMessage", chat_id=chat_id, message_id=_nmid)).start()
         bump_stat("flood_muted")
         return
     # 广告拦截：内置词库+自定义词+正则，归一化防变体；累计3次禁言1小时
@@ -936,7 +961,7 @@ def handle_callback(cb):
             for payload in pend["messages"]:
                 ok, mid = send_payload(target, payload)
                 if ok and isinstance(target, str) and target.startswith("@"):
-                    links.append(f"https://t.me/{target[1:]}/{mid}")
+                    links.append(f"https://t.me/{target.lstrip('@')}/{mid}")
                 elif not ok:
                     send(chat_id, f"发布到 {target} 失败：{mid}")
         for mid in pend["preview_ids"]:
@@ -1088,36 +1113,50 @@ def handle_private(msg):
 POST_API_KEY = os.environ.get("POST_API_KEY", "").strip()
 POST_API_PORT = int(os.environ.get("POST_API_PORT", "8787"))
 
+def _body_text(body):
+    """正文兼容 text/caption 两字段（284 无字主贴根因：caption 被静默丢弃）。"""
+    return body.get("text") or body.get("caption") or ""
+
+def _has_text(s):
+    return bool(re.sub(r"<[^>]+>", "", s or "").strip())
+
+EMPTY_CAPTION_ERR = "拒绝发送：text/caption 均为空（防无字主贴/无标题文件贴），请带正文或一行标题"
+
 def send_payload(chat_id, payload, extra_row=None):
     """按 payload 发一条消息到 chat_id，返回 (ok, message_id或错误)。"""
     buttons = [row[:] for row in payload.get("buttons") or []]
     if extra_row:
         buttons.append(extra_row)
     markup = {"inline_keyboard": buttons} if buttons else None
+    text = _body_text(payload)
+    if (payload.get("photo_b64") or payload.get("document_b64")
+            or payload.get("document_upload_url") or payload.get("photo")
+            or payload.get("document")) and not _has_text(text):
+        return False, EMPTY_CAPTION_ERR
     if payload.get("copy_latest_warehouse"):
         src = STATE.get("warehouse_last")
         if not src:
             return False, "仓库群暂无文件记录"
         r = api("copyMessage", chat_id=chat_id, from_chat_id=src["chat_id"],
-                message_id=src["message_id"], caption=payload.get("text") or None,
-                parse_mode="HTML" if payload.get("text") else None, reply_markup=markup)
+                message_id=src["message_id"], caption=text or None,
+                parse_mode="HTML" if text else None, reply_markup=markup)
     elif payload.get("photo_b64"):
         r = send_file_b64(chat_id, payload["photo_b64"], payload.get("filename", "banner.jpg"),
-            payload.get("text", ""), buttons or None, kind="photo")
+            text, buttons or None, kind="photo")
     elif payload.get("document_b64"):
         r = send_file_b64(chat_id, payload["document_b64"], payload.get("filename", "file.ipa"),
-            payload.get("text", ""), buttons or None, kind="document")
+            text, buttons or None, kind="document")
     elif payload.get("document_upload_url"):
         r = send_document_upload(chat_id, payload["document_upload_url"],
-            payload.get("filename", "file.ipa"), payload.get("text", ""), buttons or None)
+            payload.get("filename", "file.ipa"), text, buttons or None)
     elif payload.get("photo"):
         r = api("sendPhoto", chat_id=chat_id, photo=payload["photo"],
-                caption=payload.get("text", ""), parse_mode="HTML", reply_markup=markup)
+                caption=text, parse_mode="HTML", reply_markup=markup)
     elif payload.get("document"):
         r = api("sendDocument", chat_id=chat_id, document=payload["document"],
-                caption=payload.get("text", ""), parse_mode="HTML", reply_markup=markup)
+                caption=text, parse_mode="HTML", reply_markup=markup)
     else:
-        r = api("sendMessage", chat_id=chat_id, text=payload.get("text", ""),
+        r = api("sendMessage", chat_id=chat_id, text=text,
                 parse_mode="HTML", reply_markup=markup)
     if r.get("ok"):
         return True, r["result"]["message_id"]
@@ -1129,7 +1168,7 @@ def api_post(body):
     if not body.get("preview_messages") and "chat_id" not in body:
         raise KeyError("chat_id")
     draft = {"target": {"name": str(body.get("chat_id")), "chat_id": body.get("chat_id")},
-             "text": body.get("text", ""), "photo": body.get("photo"), "document": body.get("document"), "thumbnail": body.get("thumbnail"),
+             "text": _body_text(body), "photo": body.get("photo"), "document": body.get("document"), "thumbnail": body.get("thumbnail"),
              "buttons": body.get("buttons")}
     if body.get("schedule_at"):
         dt = parse_schedule(body["schedule_at"])
@@ -1153,7 +1192,7 @@ def api_post(body):
             preview_ids.append(mid)
         STATE.setdefault("pending", {})[pid] = {
             "messages": msgs, "preview_ids": preview_ids,
-            "targets": body.get("targets") or [t["chat_id"] for t in CFG["targets"]]}
+            "targets": body.get("targets") or [t.get("chat_id") if isinstance(t, dict) else t for t in CFG.get("targets", [])]}
         save_state()
         return 200, {"ok": True, "preview_id": pid, "preview_message_ids": preview_ids}
     if body.get("copy_latest_warehouse") or body.get("copy_warehouse_message_id"):
@@ -1166,10 +1205,36 @@ def api_post(body):
             src = STATE.get("warehouse_last")
         if not src:
             return 404, {"ok": False, "error": "仓库群暂无文件记录，先把文件发到仓库群"}
+        if body.get("thumbnail_b64") and src.get("file_id"):
+            # 带 logo 缩略图补挂：用 file_id 重发 document 并指定 thumbnail（大文件不经服务器流量）
+            import base64 as _b64
+            boundary = uuid.uuid4().hex
+            parts = []
+            def _f(name, value):
+                parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+            _f("chat_id", str(body["chat_id"])); _f("document", src["file_id"])
+            if _body_text(body):
+                _f("caption", _body_text(body)); _f("parse_mode", "HTML")
+            if body.get("buttons"):
+                _f("reply_markup", json.dumps({"inline_keyboard": body["buttons"]}))
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"thumbnail\"; filename=\"thumb.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode()
+                         + _b64.b64decode(body["thumbnail_b64"]) + b"\r\n")
+            parts.append(f"--{boundary}--\r\n".encode())
+            req = urllib.request.Request(f"{API}/sendDocument", data=b"".join(parts),
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    r = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                r = {"ok": False, "description": e.read().decode(errors="ignore")[:300]}
+            if not r.get("ok"):
+                return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
+            return 200, {"ok": True, "message_id": r["result"]["message_id"],
+                         "file_name": src.get("file_name"), "file_size": src.get("file_size")}
         r = api("copyMessage", chat_id=body["chat_id"],
                 from_chat_id=src["chat_id"], message_id=src["message_id"],
-                caption=body.get("text") or None,
-                parse_mode="HTML" if body.get("text") else None,
+                caption=_body_text(body) or None,
+                parse_mode="HTML" if _body_text(body) else None,
                 reply_markup={"inline_keyboard": body["buttons"]} if body.get("buttons") else None)
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
@@ -1179,36 +1244,44 @@ def api_post(body):
         src = body["copy_from"]
         r = api("copyMessage", chat_id=body["chat_id"],
                 from_chat_id=src["chat_id"], message_id=src["message_id"],
-                caption=body.get("text") or None,
-                parse_mode="HTML" if body.get("text") else None,
+                caption=_body_text(body) or None,
+                parse_mode="HTML" if _body_text(body) else None,
                 reply_markup={"inline_keyboard": body["buttons"]} if body.get("buttons") else None)
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"]}
     if body.get("photo_b64") or body.get("document_b64"):
+        if not _has_text(_body_text(body)):
+            return 400, {"ok": False, "error": EMPTY_CAPTION_ERR}
         kind = "photo" if body.get("photo_b64") else "document"
         r = send_file_b64(body["chat_id"], body[kind + "_b64"],
             body.get("filename", "banner.jpg" if kind == "photo" else "file.ipa"),
-            body.get("text", ""), body.get("buttons"), kind=kind,
+            _body_text(body), body.get("buttons"), kind=kind,
             thumbnail_b64=body.get("thumbnail_b64"))
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"],
-                     "chat_id": r["result"]["chat"]["id"]}
+                     "chat_id": r["result"]["chat"]["id"],
+                     "thumbnail_ok": bool((r["result"].get("document") or {}).get("thumbnail"))}
     if body.get("document_upload_url"):
+        if not _has_text(_body_text(body)):
+            return 400, {"ok": False, "error": EMPTY_CAPTION_ERR}
         r = send_document_upload(body["chat_id"], body["document_upload_url"],
-            body.get("filename", "file.ipa"), body.get("text", ""),
+            body.get("filename", "file.ipa"), _body_text(body),
             body.get("buttons"), body.get("thumbnail"),
             thumbnail_b64=body.get("thumbnail_b64"))
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         return 200, {"ok": True, "message_id": r["result"]["message_id"],
-                     "chat_id": r["result"]["chat"]["id"]}
+                     "chat_id": r["result"]["chat"]["id"],
+                     "thumbnail_ok": bool((r["result"].get("document") or {}).get("thumbnail"))}
     if body.get("media_group_files"):
         if not 2 <= len(body["media_group_files"]) <= 10:
             return 400, {"ok": False, "error": "media_group_files needs 2-10 files"}
+        if not _has_text(_body_text(body)):
+            return 400, {"ok": False, "error": EMPTY_CAPTION_ERR}
         r = send_media_group_files(body["chat_id"], body["media_group_files"],
-                                   body.get("text", ""), body.get("buttons"))
+                                   _body_text(body), body.get("buttons"))
         if not r.get("ok"):
             return 502, {"ok": False, "error": str(r.get("description", ""))[:300]}
         ids = [m["message_id"] for m in r["result"]]
@@ -1230,7 +1303,9 @@ def api_post(body):
         if not 2 <= len(body["media_group"]) <= 10:
             return 400, {"ok": False,
                          "error": f"media_group needs 2-10 files, got {len(body['media_group'])}"}
-        caption = body.get("text") or ""
+        caption = _body_text(body)
+        if not _has_text(caption):
+            return 400, {"ok": False, "error": EMPTY_CAPTION_ERR}
         if len(re.sub(r"<[^>]+>", "", caption)) > 1024:
             return 400, {"ok": False, "error": "media_group caption exceeds 1024 characters"}
         media = []
@@ -1253,6 +1328,8 @@ def api_post(body):
             if not br.get("ok"):
                 out["buttons_error"] = str(br.get("description", ""))[:300]
         return 200, out
+    if not _has_text(draft.get("text")):
+        return 400, {"ok": False, "error": EMPTY_CAPTION_ERR}
     ok, r = publish(draft)
     if not ok:
         return 502, {"ok": False, "error": r.get("description", "")[:300]}
@@ -1269,7 +1346,7 @@ def api_edit(body):
     if body.get("photo_b64"):
         import base64 as _b64
         r = edit_media_photo(body["chat_id"], body["message_id"], body["photo_b64"],
-                             caption=body.get("caption", ""), buttons=body.get("buttons"))
+                             caption=_body_text(body), buttons=body.get("buttons"))
     elif body.get("photo") or body.get("caption") is not None:
         r = api("editMessageCaption", chat_id=body["chat_id"], message_id=body["message_id"],
                 caption=body.get("caption", body.get("text", "")), parse_mode="HTML",
@@ -1423,8 +1500,10 @@ def main():
     me = api("getMe")
     if not me.get("ok"):
         sys.exit(f"token 无效或网络不通：{me.get('description', '')[:200]}")
+    global BOT_USERNAME
+    BOT_USERNAME = me["result"]["username"]
     set_bot_commands()
-    print(f"机器人 @{me['result']['username']} 已启动", flush=True)
+    print(f"机器人 @{BOT_USERNAME} 已启动", flush=True)
     threading.Thread(target=scheduler_loop, daemon=True).start()
     start_post_api()
     offset = STATE.get("offset", 0)

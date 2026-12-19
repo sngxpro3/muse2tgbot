@@ -130,7 +130,7 @@ def _rounded(img, size, radius):
     return out
 
 def make_banner(title, sub, version='', category='', icon=None, file_type=None,
-                layout=None, out='banner.jpg'):
+                layout=None, out='banner.jpg', signature=''):
     if icon is None and file_type:
         icon = file_type_icon(file_type)
     if layout is None:
@@ -198,7 +198,8 @@ def make_banner(title, sub, version='', category='', icon=None, file_type=None,
         d.line([(86, 395), (206, 395)], fill=accent, width=7)
         d.text((86, 433), sub, font=font(44), fill=(0, 0, 0, 130))
         d.text((84, 430), sub, font=font(44), fill=(240, 245, 252))
-        d.text((84, 620), '少年歌行宝藏频道 @sngxpost', font=font(30), fill=(255, 255, 255, 150))
+        if signature:  # 频道签名，如 '我的频道 @mychannel'，不传则不画
+            d.text((84, 620), signature, font=font(30), fill=(255, 255, 255, 150))
     img.convert('RGB').save(out, quality=92)
     return out
 

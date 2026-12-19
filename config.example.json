@@ -40,5 +40,8 @@
   "voice": false,
   "video_note": false
  },
- "rules_text": ""
+ "rules_text": "",
+ "search_channel": "@your_channel",
+ "bot_username": "",
+ "warehouse_chat_id": null
 }
